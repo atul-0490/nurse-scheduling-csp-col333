@@ -1,7 +1,25 @@
-import sys
+"""Part A: build a nurse roster that satisfies the hard constraints H1-H9.
+
+The search is a day-by-day CSP: for each day we decide how many surgical (B)
+shifts to run, turn the exact coverage requirement into a list of role groups
+(B, M, A, E with multiplicities), choose a set of nurses for each group, rest
+everybody else, and recurse into the next day.  Building H4 into the day
+construction means coverage is never violated and never has to be repaired.
+"""
+
 import csv
 import json
+import random
+import sys
 import time
+from itertools import combinations
+
+if hasattr(int, "bit_count"):
+    def popcount(value):
+        return value.bit_count()
+else:  # pragma: no cover - Python < 3.10 fallback
+    def popcount(value):
+        return bin(value).count("1")
 
 
 def parse_input(input_csv):
@@ -31,148 +49,344 @@ def build_leave_matrix(N, D, leaves):
     return on_leave
 
 
-def shift_cost(s):
-    if s == "B":
-        return 2
-    if s in ("M", "A", "E"):
-        return 1
-    return 0
+def hall_ok(items, taken_mask):
+    """Exact feasibility test for one day's role demands.
 
-
-def is_morning(s):
-    return s in ("M", "B")
+    ``items`` is a list of ``(demand, candidate_mask)`` pairs, one per role
+    group.  Nurses inside a group are interchangeable, so by the deficiency
+    form of Hall's theorem an assignment of distinct nurses exists if and only
+    if, for *every* subset of groups, the summed demand does not exceed the
+    size of the union of their candidate sets.  With at most four groups this
+    is 15 cheap bitmask checks, and it is exact - it never rejects a day that
+    could actually be staffed.
+    """
+    count = len(items)
+    if count == 0:
+        return True
+    free = ~taken_mask
+    for subset in range(1, 1 << count):
+        demand = 0
+        union = 0
+        index = 0
+        bits = subset
+        while bits:
+            if bits & 1:
+                need, mask = items[index]
+                demand += need
+                union |= mask
+            bits >>= 1
+            index += 1
+        if demand > popcount(union & free):
+            return False
+    return True
 
 
 def solve(N, D, N_s, m, a, e, T, days, K, leaves):
     on_leave = build_leave_matrix(N, D, leaves)
+    day_units = m + a + e
+
+    # Suffix counts for the capacity bounds: days from `day` onwards on which a
+    # nurse is not on leave, and how many of those are surgical days (the only
+    # days where the 2-unit B shift is possible).
+    avail = [[0] * (D + 1) for _ in range(N)]
+    s_avail = [[0] * (D + 1) for _ in range(N)]
+    for n in range(N):
+        free_suffix = avail[n]
+        surg_suffix = s_avail[n]
+        for d in range(D - 1, -1, -1):
+            free = not on_leave[n][d]
+            free_suffix[d] = free_suffix[d + 1] + (1 if free else 0)
+            surg_suffix[d] = surg_suffix[d + 1] + (
+                1 if free and n < N_s and days[d] == "S" else 0)
+
+    s_days_left = [0] * (D + 1)
+    for d in range(D - 1, -1, -1):
+        s_days_left[d] = s_days_left[d + 1] + (1 if days[d] == "S" else 0)
+
     A = [[None] * D for _ in range(N)]
     used = [0] * N
     streak = [0] * N
     prev = [None] * N
 
     best = None
-    deadline = time.time() + max(0.05, T * 0.98)
+    nodes = 0
+    node_limit = 0
+    truncated = False
+    deadline = time.time() + max(0.05, min(T * 0.97, T - 0.15))
+    rng = random.Random(20260902)
+    noise = list(range(N))
 
-    def timed_out():
-        return time.time() >= deadline
+    def budget_exceeded():
+        """True once this attempt must stop; records that it was cut short.
 
-    def can_take(nurse, day, shift):
-        if on_leave[nurse][day]:
-            return shift == "R"
-        if shift == "B" and (nurse >= N_s or days[day] != "S"):
-            return False
-        cost = shift_cost(shift)
-        if used[nurse] + cost > K:
-            return False
-        if shift != "R" and streak[nurse] + 1 >= 6:
-            return False
-        p = prev[nurse]
-        if p is not None and is_morning(p) and is_morning(shift):
-            return False
-        if p == "E" and is_morning(shift):
-            return False
-        if p == "B" and shift not in ("R", "E"):
-            return False
-        if D >= 6 and day >= 5 and shift != "R":
-            for d in range(day - 5, day):
-                if A[nurse][d] == "R":
-                    break
-            else:
-                return False
-        return True
+        The flag is sticky: the clock is only sampled every 256 nodes, so
+        without stickiness an expired deadline would abandon a single subtree
+        and let the other 255 calls carry on searching.
+        """
+        nonlocal truncated
+        if truncated:
+            return True
+        if nodes >= node_limit:
+            truncated = True
+            return True
+        if not (nodes & 255) and time.time() >= deadline:
+            truncated = True
+            return True
+        return False
+
+    def reset_state():
+        for n in range(N):
+            used[n] = 0
+            streak[n] = 0
+            prev[n] = None
+            row = A[n]
+            for d in range(D):
+                row[d] = None
 
     def apply(nurse, day, shift):
         A[nurse][day] = shift
-        cost = shift_cost(shift)
-        used[nurse] += cost
-        old_p, old_st = prev[nurse], streak[nurse]
-        streak[nurse] = 0 if shift == "R" else old_st + 1
+        old_prev = prev[nurse]
+        old_streak = streak[nurse]
+        if shift == "R":
+            streak[nurse] = 0
+        else:
+            streak[nurse] = old_streak + 1
+            used[nurse] += 2 if shift == "B" else 1
         prev[nurse] = shift
-        return old_p, old_st, cost
+        return old_prev, old_streak
 
-    def undo(nurse, day, shift, old_p, old_st, cost):
+    def undo(nurse, day, shift, old_prev, old_streak):
         A[nurse][day] = None
-        used[nurse] -= cost
-        streak[nurse] = old_st
-        prev[nurse] = old_p
+        if shift != "R":
+            used[nurse] -= 2 if shift == "B" else 1
+        streak[nurse] = old_streak
+        prev[nurse] = old_prev
 
     def snapshot():
         return {f"N{n}_{d}": A[n][d] for n in range(N) for d in range(D)}
 
-    def candidates(day, shift, taken):
-        out = []
+    def role_masks(day):
+        """Bitmask of nurses that may legally take each role on `day`.
+
+        One pass, no per-cell function calls, because this runs at every node.
+        Encodes H9 (leave), H5 (streak), H8 (K), H6 (after B only R/E),
+        H2 (no morning after morning), H3 (no morning after evening) and the
+        surgical-nurse/surgical-day restriction on B.
+        """
+        surgical_day = days[day] == "S"
+        mask_b = mask_m = mask_a = mask_e = 0
+        bit = 1
         for n in range(N):
-            if n in taken:
+            if not on_leave[n][day] and streak[n] < 5 and used[n] < K:
+                p = prev[n]
+                if p == "B":
+                    mask_e |= bit          # H6: a B day may only be followed by R or E
+                else:
+                    mask_e |= bit
+                    mask_a |= bit
+                    if p != "M" and p != "E":   # H2 and H3 block morning-type work
+                        mask_m |= bit
+                        if surgical_day and n < N_s and used[n] + 2 <= K:
+                            mask_b |= bit
+            bit <<= 1
+        return mask_b, mask_m, mask_a, mask_e
+
+    def bounds_ok(day):
+        """Safe global lower-bound pruning on the remaining days.
+
+        A day always consumes exactly ``m + a + e`` shift units: B costs two
+        units but simultaneously covers one morning and one afternoon, so the
+        remaining unit demand is exact rather than an estimate.  Each per-shift
+        demand is compared against a strict upper bound on what the nurses can
+        still supply, so this can only reject genuinely infeasible states.
+        """
+        window = D - day
+        if window <= 0 or day_units == 0:
+            return True
+        need_units = window * day_units
+        need_m = window * m
+        need_a = window * a
+        need_e = window * e
+        # H5 forces at least floor(window / 6) rest days inside the window.
+        max_work = window - window // 6
+        # H2 keeps morning-type days non-adjacent, so at most ceil(window / 2).
+        morning_cap = (window + 1) // 2
+        cap_units = cap_m = cap_a = cap_e = 0
+        for n in range(N):
+            remaining = K - used[n]
+            if remaining <= 0:
                 continue
-            if can_take(n, day, shift):
-                out.append(n)
-        # Prefer nurses with fewer shifts used so far (helps H8 later)
-        out.sort(key=lambda n: (used[n], n))
-        return out
-
-    def place_roles(day, roles, idx, taken):
-        nonlocal best
-        if timed_out():
+            work = avail[n][day]
+            if work > max_work:
+                work = max_work
+            if work <= 0:
+                continue
+            # Extra units beyond one per worked day can only come from B days.
+            extra = s_avail[n][day]
+            if extra > work:
+                extra = work
+            units = work + extra
+            cap_units += remaining if remaining < units else units
+            plain = work if work < remaining else remaining
+            cap_a += plain
+            cap_e += plain
+            cap_m += plain if plain < morning_cap else morning_cap
+        if not (cap_units >= need_units and cap_m >= need_m
+                and cap_a >= need_a and cap_e >= need_e):
             return False
-        if idx == len(roles):
-            rest_undo = []
-            for n in range(N):
-                if n in taken:
+
+        # H7 needs one B per remaining surgical day.  A surgical nurse can
+        # supply at most floor(remaining / 2) of them (B costs two units), and
+        # only on surgical days where they are not on leave.
+        need_b = s_days_left[day]
+        if need_b:
+            cap_b = 0
+            for n in range(N_s):
+                pairs = (K - used[n]) // 2
+                if pairs <= 0:
                     continue
-                if not can_take(n, day, "R"):
-                    for rn, rs, old in rest_undo:
-                        undo(rn, day, rs, *old)
-                    return False
-                old = apply(n, day, "R")
-                rest_undo.append((n, "R", old))
-            ok = search(day + 1)
-            if ok:
+                slots = s_avail[n][day]
+                if slots > morning_cap:
+                    slots = morning_cap
+                cap_b += pairs if pairs < slots else slots
+                if cap_b >= need_b:
+                    break
+            if cap_b < need_b:
+                return False
+        return True
+
+    def b_reserve(day):
+        """How many further B shifts the surgical nurses could still afford."""
+        total = 0
+        for n in range(N_s):
+            spare = K - used[n]
+            if spare >= 2:
+                total += spare // 2
+        return total
+
+    def candidate_key(shift, day, guard):
+        """Value ordering: balance load first, protect future B shifts second.
+
+        ``used`` comes first because K is almost always the binding resource.
+        The handicap protects H7: every remaining surgical day still needs a
+        nurse holding two spare units.  Giving an ordinary (one-unit) shift to
+        a surgical nurse whose spare capacity is *even* drops
+        ``floor(spare / 2)`` by one and therefore destroys one future B slot,
+        while an odd spare capacity costs nothing.  So once the reserve gets
+        tight we prefer to spend odd-capacity nurses on M/A/E and leave the
+        even-capacity ones free to run surgeries.
+        """
+        ordinary = shift != "B"
+        def key(n):
+            penalty = 0
+            if guard and ordinary and n < N_s:
+                spare = K - used[n]
+                if spare >= 2 and not spare & 1:
+                    penalty = 1
+            return (used[n] + penalty, streak[n], noise[n])
+        return key
+
+    def place_groups(day, groups, index, taken_mask, suffix_items, guard):
+        """Assign nurses to the day's role groups, then recurse to the next day."""
+        nonlocal nodes
+        if index == len(groups):
+            rested = []
+            for n in range(N):
+                if not (taken_mask >> n) & 1:
+                    rested.append((n, apply(n, day, "R")))
+            if search(day + 1):
                 return True
-            for rn, rs, old in rest_undo:
-                undo(rn, day, rs, *old)
+            for n, old in rested:
+                undo(n, day, "R", *old)
             return False
 
-        shift = roles[idx]
-        for n in candidates(day, shift, taken):
-            old = apply(n, day, shift)
-            taken.add(n)
-            if place_roles(day, roles, idx + 1, taken):
-                return True
-            taken.remove(n)
-            undo(n, day, shift, *old)
-            if timed_out():
+        shift, need, mask = groups[index]
+        candidates = [n for n in range(N)
+                      if (mask >> n) & 1 and not (taken_mask >> n) & 1]
+        if len(candidates) < need:
+            return False
+        candidates.sort(key=candidate_key(shift, day, guard))
+        remaining_items = suffix_items[index + 1]
+
+        for combo in combinations(candidates, need):
+            nodes += 1
+            if budget_exceeded():
                 return False
+            next_taken = taken_mask
+            for n in combo:
+                next_taken |= 1 << n
+            # Forward check: can the still-unfilled groups still be staffed?
+            if remaining_items and not hall_ok(remaining_items, next_taken):
+                continue
+            applied = [(n, apply(n, day, shift)) for n in combo]
+            if place_groups(day, groups, index + 1, next_taken, suffix_items,
+                            guard):
+                return True
+            for n, old in applied:
+                undo(n, day, shift, *old)
         return False
 
     def search(day):
-        nonlocal best
-        if timed_out():
+        nonlocal best, nodes
+        nodes += 1
+        if budget_exceeded():
             return False
         if day == D:
             best = snapshot()
             return True
+        if not bounds_ok(day):
+            return False
 
-        for n in range(N):
-            if on_leave[n][day] and not can_take(n, day, "R"):
-                return False
+        mask_b, mask_m, mask_a, mask_e = role_masks(day)
+        # Only protect the B reserve once it is actually scarce; while it is
+        # plentiful the handicap would just distort load balancing.
+        need_b = s_days_left[day]
+        guard = need_b > 0 and b_reserve(day) < 3 * need_b
+        if days[day] == "S":
+            # H7: a surgical day needs at least one B.  Smallest count first -
+            # B burns two units of K and forces R/E the next day, so extra B
+            # shifts only make later days harder.
+            low = 1
+            high = min(m, a, popcount(mask_b))
+        else:
+            low = high = 0
 
-        surgical = days[day] == "S"
-        max_b = min(m, a, N_s) if surgical else 0
-        min_b = 1 if surgical else 0
-        b_order = list(range(min_b, max_b + 1))
-        if surgical:
-            b_order.sort(reverse=True)
-
-        for b in b_order:
-            roles = ["B"] * b + ["M"] * (m - b) + ["A"] * (a - b) + ["E"] * e
-            if place_roles(day, roles, 0, set()):
+        for b in range(low, high + 1):
+            groups = [("B", b, mask_b), ("M", m - b, mask_m),
+                      ("A", a - b, mask_a), ("E", e, mask_e)]
+            groups = [g for g in groups if g[1] > 0]
+            # Most-constrained group first (MRV over the four role classes).
+            groups.sort(key=lambda g: popcount(g[2]) - g[1])
+            items = [(g[1], g[2]) for g in groups]
+            if not hall_ok(items, 0):
+                continue
+            # suffix_items[i] = groups still unfilled after group i-1 is placed.
+            suffix_items = [items[i:] for i in range(len(items) + 1)]
+            if place_groups(day, groups, 0, 0, suffix_items, guard):
                 return True
-            if timed_out():
-                break
+            if truncated:
+                return False
         return False
 
-    search(0)
-    return best if best is not None else {}
+    # Randomized restarts with a growing node budget.  A single depth-first
+    # pass can sink into one hopeless subtree; restarting with different
+    # tie-breaking escapes that.  If an attempt finishes without hitting the
+    # budget, the instance is provably infeasible and we can stop immediately.
+    node_limit = 200000
+    attempt = 0
+    while True:
+        truncated = False
+        nodes = 0
+        reset_state()
+        if search(0):
+            return best if best is not None else {}
+        if not truncated:
+            return {}
+        if time.time() >= deadline:
+            return {}
+        attempt += 1
+        rng.shuffle(noise)
+        node_limit *= 4
 
 
 def write_solution(path, solution):
