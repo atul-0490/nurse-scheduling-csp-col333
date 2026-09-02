@@ -1,0 +1,5 @@
+*.json
+_pycache_
+stress_test/
+Notes/
+*.txt
