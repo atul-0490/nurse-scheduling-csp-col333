@@ -1,6 +1,12 @@
 *.json
-_pycache_
+__pycache__/
+*.pyc
 stress_test/
 Notes/
-*.txt
 .claude/
+comparison_results/
+.bench_*.py
+bench_*.py
+.res_*.json
+pdf_extract.txt
+submission.zip

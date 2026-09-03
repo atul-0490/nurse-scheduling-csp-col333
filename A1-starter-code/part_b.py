@@ -12,6 +12,7 @@ Structure:
 
 import csv
 import json
+import math
 import random
 import sys
 import time
@@ -1142,6 +1143,86 @@ def solve(N, D, N_s, m, a, e, T, days, K, leaves):
             applied += 1
         return cur
 
+    def anneal_kick(M, counts, loads, cost, temp, steps):
+        """Simulated-annealing burst on the incumbent (AIMA 4.1).
+
+        `perturb` only ever drifts sideways or takes the occasional uphill
+        swap before the descent pulls it straight back, so a basin whose rim
+        is more than one move high is closed to it - and the residual
+        suboptimal instances are exactly those.  This is the same stochastic
+        hill-climbing extended with the Metropolis rule: a random legal swap
+        or handoff is accepted outright when it does not raise the objective
+        and, when it does, with probability exp(-delta / temp).  A run of
+        uphill moves can therefore be strung together, which is what walks
+        the roster over the rim.  The temperature cools across the burst and
+        the caller descends afterwards, so every excursion ends in
+        intensification.
+
+        Only the incumbent is walked - unlike widening the search into a
+        beam, no part of the time budget is taken away from it.
+        """
+        if D == 0:
+            return cost
+        # Which nurses work a given day only changes on a handoff, so the
+        # day's rosters are built once per burst and patched in place.
+        # Rescanning all N nurses on every step is what would otherwise make
+        # the burst cost O(N) a move for no information gained.
+        day_workers = []
+        day_resters = []
+        for day in range(D):
+            working = []
+            resting = []
+            for n in range(N):
+                if M[n][day] == "R":
+                    resting.append(n)
+                else:
+                    working.append(n)
+            day_workers.append(working)
+            day_resters.append(resting)
+
+        cur = cost
+        cooling = 0.997
+        for step in range(steps):
+            if cur <= target:
+                break
+            if not (step & 255) and timed_out():
+                break
+            day = rng.randrange(D)
+            working = day_workers[day]
+            count = len(working)
+            if not count:
+                temp *= cooling
+                continue
+            if count >= 2 and rng.randrange(3):
+                n1 = working[rng.randrange(count)]
+                n2 = working[rng.randrange(count)]
+                s1 = M[n1][day]
+                s2 = M[n2][day]
+                if n1 != n2 and s1 != s2:
+                    delta = swap_delta(counts, n1, s1, n2, s2)
+                    if ((delta <= 0 or rng.random() < math.exp(-delta / temp))
+                            and swap_legal(M, loads, day, n1, s1, n2, s2)):
+                        swap_commit(M, counts, loads, day, n1, s1, n2, s2)
+                        cur += delta
+            else:
+                resting = day_resters[day]
+                if resting:
+                    n1 = working[rng.randrange(count)]
+                    shift = M[n1][day]
+                    slot = rng.randrange(len(resting))
+                    n2 = resting[slot]
+                    delta = handoff_delta(counts, n1, n2, shift)
+                    if ((delta <= 0 or rng.random() < math.exp(-delta / temp))
+                            and handoff_legal(M, loads, day, n2, shift)):
+                        handoff_commit(M, counts, loads, day, n1, n2, shift)
+                        cur += delta
+                        resting[slot] = n1
+                        working[working.index(n1)] = n2
+            temp *= cooling
+            if temp < 0.05:
+                temp = 0.05
+        return cur
+
     def matrix_state(M):
         counts = []
         loads = []
@@ -1214,19 +1295,24 @@ def solve(N, D, N_s, m, a, e, T, days, K, leaves):
             work = fresh
             counts, loads, cost = matrix_state(work)
         else:
-            # Kick strength grows with stagnation: gentle while progress is
-            # recent, far stronger once the descent keeps falling back into
-            # the same optimum.
-            if stagnation < 10:
-                strength = 2 + rng.randrange(3)
-            elif stagnation < 40:
-                strength = 5 + rng.randrange(6)
-            else:
-                strength = 10 + rng.randrange(11)
             work = [row[:] for row in best_matrix]
             counts = best_counts[:]
             loads = best_loads[:]
-            cost = perturb(work, counts, loads, best_cost, strength)
+            if stagnation < 10:
+                # Recent progress: a gentle random kick, then descend.  This
+                # is what already solves the easy instances, so it is left
+                # alone while it is still paying off.
+                cost = perturb(work, counts, loads, best_cost,
+                               2 + rng.randrange(3))
+            else:
+                # Stuck: escalate to a simulated-annealing burst, which can
+                # string uphill moves together and climb out of the basin
+                # that a one-move kick keeps falling back into.  The
+                # temperature rises the longer the descent keeps returning
+                # to the same optimum.
+                temp = 1.5 if stagnation < 40 else 3.0
+                cost = anneal_kick(work, counts, loads, best_cost, temp,
+                                   max(40, 6 * (N + D)))
         cost = local_improve(work, counts, loads, cost)
         if cost < best_cost:
             best_cost = cost

@@ -1,0 +1,69 @@
+Atul Kumar; PARTH ARVIND RATHI
+
+COL333 Assignment 1: Nurse Scheduling
+
+
+Part A
+
+We cast the roster as a day by day CSP rather than one variable per nurse-day
+cell. For each day we first choose how many surgical shifts (B) to run, then
+expand the exact staffing quotas into role groups: B, M, A, and E, with a B
+covering both a morning and an afternoon. Everyone left over rests. That way
+coverage (H4) and the surgical day rule (H7) hold by construction; nurses on
+leave are simply never candidates (H9), and every nurse gets exactly one
+assignment per day (H1).
+
+The legal domain for each role is a bit-mask: we precompute leave and
+surgical eligibility once, then at each node filter on streak (H5), remaining
+K (H8), and the adjacency rules after B / M / E (H2, H3, H6). Nurses are
+placed one at a time instead of enumerating whole groups. After every
+placement we recompute, for each unfinished role, how many candidates it
+still has versus how many it still needs if any role is short we fail the
+branch (forward checking); otherwise we fill the tightest role next (MRV).
+Because order inside a role does not matter, we force strictly increasing
+positions in the candidate list so each set of nurses is tried once.
+
+Value ordering prefers nurses who have used fewer shifts (to protect K),
+then lower streak, then a per restart random tie break. When future surgeries
+are scarce we also avoid spending a one unit shift on a surgical nurse whose
+spare capacity is even, because that destroys one future B slot.
+
+Before descending into the next day we prune with safe capacity bounds:
+remaining unit demand is exact (every day costs m+a+e), and supply is capped
+by spare K, non leave days, forced rests from H5, morning non*adjacency from
+H2, and how many B shifts surgical nurses can still afford. A cheap global
+K vs demand check runs first.
+
+Plain DFS can still lock onto a doomed early day, so we use randomised
+restarts: each attempt has a small node budget; when it is exhausted we
+reshuffle the tie break and retry with a larger budget. If an attempt finishes
+without hitting the budget, the search space is exhausted and we return {}.
+A sticky time deadline aborts the whole run cleanly.
+
+
+Part B
+
+We reuse the Part A constructor, but extend its value ordering with the exact
+marginal soft cost of giving a nurse that shift. The roster cost separates
+cleanly across nurses, so any move that touches two nurses has an O(1) cost
+delta from cached morning / afternoon / evening counts. We also compute an
+admissible lower bound on the objective (from the fixed column totals and the
+K cap, ignoring leave and adjacency); hitting it proves optimality and we stop.
+
+Once a feasible roster exists we hill climb with three same day neighbourhoods
+that never break daily coverage: (1) swap two workers’ shifts, (2) hand a
+shift from a worker to a resting nurse, and (3) merge / split turn an M+A
+pair into one B, or the reverse. Merge/split is essential because it is the
+only move that changes how many surgeries a day runs; plain swaps cannot
+reach those rosters. We evaluate the cheap delta first and only then check
+legality (adjacency, K, H5, H7). Candidate nurses are ranked by their own
+marginal cost so we scan the most promising pairs first rather than all of
+them.
+
+Around the descent we run iterated local search: perturb the best roster
+(preferring cost neutral swaps so we drift across equal cost plateaus),
+re descend, and keep the best seen. Kick strength grows with stagnation.
+After many fruitless perturbations we rebuild from scratch with the opposite
+construction priority (soft cost vs load), and we cap how many barren rebuilds
+we allow so we do not burn the whole time budget when the lower bound is not
+attainable.
