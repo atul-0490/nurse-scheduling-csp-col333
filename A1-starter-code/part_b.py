@@ -3,15 +3,19 @@
 Structure:
   1. construct a feasible roster with the Part A day-by-day CSP search, but
      order candidate nurses by the *exact* marginal soft cost of each shift;
-  2. hill-climb with two coverage-preserving neighbourhoods, evaluating every
-     move in O(1) via the per-nurse decomposition of the objective;
-  3. iterated local search - randomly perturb the best roster and re-descend,
-     with an occasional full rebuild for diversification - until the time
-     budget runs out, always keeping the cheapest valid roster seen.
+  2. hill-climb with three coverage-preserving neighbourhoods (swap, handoff
+     and merge/split), evaluating every move in O(1) via the per-nurse
+     decomposition of the objective;
+  3. iterated local search - perturb the incumbent and re-descend, escalating
+     a stalled descent into a simulated-annealing burst that accepts the
+     occasional uphill move to leave a deep local minimum, with an occasional
+     full rebuild for diversification - until the time budget runs out,
+     always keeping the cheapest valid roster seen.
 """
 
 import csv
 import json
+import math
 import random
 import sys
 import time
@@ -1027,6 +1031,62 @@ def solve(N, D, N_s, m, a, e, T, days, K, leaves):
             applied += 1
         return cur
 
+    def anneal_kick(M, counts, loads, cost, temp, steps):
+        """Simulated-annealing burst on the single incumbent (AIMA 4.1).
+
+        This is the stochastic hill-climbing from the local-search lecture
+        extended with the Metropolis rule: a random legal swap or handoff is
+        accepted outright when it does not raise the objective and, when it
+        does, with probability exp(-delta / temp).  Accepting the occasional
+        uphill move is what climbs out of a basin that no downhill or
+        sideways move can leave - the residual deep local minima are exactly
+        those.  The temperature cools across the burst and the caller
+        descends afterwards, so every uphill excursion is followed by
+        intensification.  Only the incumbent is walked, so - unlike widening
+        the search into a beam - no part of the time budget is taken from it,
+        which is what keeps the depth the hard instances rely on.
+        """
+        if D == 0:
+            return cost
+        cur = cost
+        cooling = 0.997
+        for step in range(steps):
+            if cur <= target:
+                break
+            if not (step & 255) and timed_out():
+                break
+            day = rng.randrange(D)
+            workers = [n for n in range(N) if M[n][day] != "R"]
+            if not workers:
+                temp *= cooling
+                continue
+            if len(workers) >= 2 and rng.randrange(3):
+                n1 = workers[rng.randrange(len(workers))]
+                n2 = workers[rng.randrange(len(workers))]
+                s1 = M[n1][day]
+                s2 = M[n2][day]
+                if n1 != n2 and s1 != s2:
+                    delta = swap_delta(counts, n1, s1, n2, s2)
+                    if ((delta <= 0 or rng.random() < math.exp(-delta / temp))
+                            and swap_legal(M, loads, day, n1, s1, n2, s2)):
+                        swap_commit(M, counts, loads, day, n1, s1, n2, s2)
+                        cur += delta
+            else:
+                n1 = workers[rng.randrange(len(workers))]
+                shift = M[n1][day]
+                resters = [n for n in range(N) if M[n][day] == "R"]
+                if resters:
+                    n2 = resters[rng.randrange(len(resters))]
+                    delta = handoff_delta(counts, n1, n2, shift)
+                    if ((delta <= 0 or rng.random() < math.exp(-delta / temp))
+                            and handoff_legal(M, loads, day, n2, shift)):
+                        handoff_commit(M, counts, loads, day, n1, n2, shift)
+                        cur += delta
+            temp *= cooling
+            if temp < 0.05:
+                temp = 0.05
+        return cur
+
     def matrix_state(M):
         counts = []
         loads = []
@@ -1096,19 +1156,23 @@ def solve(N, D, N_s, m, a, e, T, days, K, leaves):
             work = fresh
             counts, loads, cost = matrix_state(work)
         else:
-            # Kick strength grows with stagnation: gentle while progress is
-            # recent, far stronger once the descent keeps falling back into
-            # the same optimum.
-            if stagnation < 10:
-                strength = 2 + rng.randrange(3)
-            elif stagnation < 40:
-                strength = 5 + rng.randrange(6)
-            else:
-                strength = 10 + rng.randrange(11)
             work = [row[:] for row in best_matrix]
             counts = best_counts[:]
             loads = best_loads[:]
-            cost = perturb(work, counts, loads, best_cost, strength)
+            if stagnation < 10:
+                # Recent progress: a gentle random kick, then descend - this
+                # is the behaviour the incumbent already solves easy instances
+                # with, left untouched so nothing that works today regresses.
+                cost = perturb(work, counts, loads, best_cost,
+                               2 + rng.randrange(3))
+            else:
+                # Stuck: a simulated-annealing burst that can climb out of the
+                # basin (temperature grows the longer the descent keeps
+                # returning to the same optimum), then descend to intensify.
+                # It walks only the incumbent, so no time is diverted from it.
+                temp = 1.5 if stagnation < 40 else 3.0
+                steps = max(40, 6 * (N + D))
+                cost = anneal_kick(work, counts, loads, best_cost, temp, steps)
         cost = local_improve(work, counts, loads, cost)
         if cost < best_cost:
             best_cost = cost
