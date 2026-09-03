@@ -35,6 +35,21 @@ SHIFT_COUNTS = {"M": (1, 0, 0), "A": (0, 1, 0), "E": (0, 0, 1),
 # Shift units charged against K (H8).
 SHIFT_UNITS = {"M": 1, "A": 1, "E": 1, "B": 2, "R": 0}
 
+# Unordered pairs of working shift types, for the same-day swap neighbourhood.
+TYPE_PAIRS = (("M", "A"), ("M", "E"), ("M", "B"),
+              ("A", "E"), ("A", "B"), ("E", "B"))
+
+# How many candidates each local-search ranking keeps.  The rankings are
+# sorted by exact marginal soft cost, so this trades a small chance of missing
+# an improving move for a bound on the work per day.  Measured on the
+# contested instances: 6 loses objective quality, 12 gains nothing over 8.
+POOL = 8
+
+# Perturbation rounds without improvement before the ILS gives up on the
+# incumbent and builds a fresh roster instead.  Measured against 25, 40, 80
+# and 120; 60 solved two instances the longer thresholds never escaped.
+REBUILD_AFTER = 60
+
 
 def parse_input(input_csv):
     with open(input_csv, "r", newline="", encoding="utf-8-sig") as f:
@@ -121,6 +136,39 @@ def objective_floor(N, D, m, a, e, K):
             # Every nurse over the balanced ceiling costs at least 2.
             floor = max(floor, -(-excess // (K - balanced_load)))
     return 2 * floor
+
+
+def best_ranked_pair(left, right, legal, limit):
+    """Best-improving legal pair drawn from two ranked candidate lists.
+
+    Every same-day neighbourhood moves work between exactly two nurses, and
+    the objective is separable per nurse, so each move's delta is the sum of
+    one term per nurse and each term depends only on that nurse.  `left` and
+    `right` hold ``(term, nurse)`` sorted ascending, so a pair's delta is the
+    sum of the two entries and both scans can stop as soon as that sum can no
+    longer beat `limit`.  Since `right` is sorted, the first *legal* partner
+    for a given left candidate is also its best one.
+
+    Returns ``((delta, l, r) or None, legality_tests_performed)``.
+    """
+    if not left or not right:
+        return None, 0
+    found = None
+    tests = 0
+    smallest = right[0][0]
+    for g1, l in left:
+        if g1 + smallest >= limit:
+            break            # sorted: no later left candidate can help either
+        for g2, r in right:
+            delta = g1 + g2
+            if delta >= limit:
+                break
+            tests += 1
+            if legal(l, r):
+                found = (delta, l, r)
+                limit = delta
+                break
+    return found, tests
 
 
 def groups_ok(items):
@@ -815,14 +863,35 @@ def solve(N, D, N_s, m, a, e, T, days, K, leaves):
         The O(1) delta is evaluated first and the more expensive legality test
         only runs for moves that actually improve the objective.
 
-        Swaps take the first improvement rather than the best.  Best
-        improvement was measured and made no difference to the final
-        objective: the handoff and merge/split passes that follow each run to
-        their own local optimum, so the day ends up in the same place either
-        way, and the extra full pass per move only costs throughput.
+        All three neighbourhoods are searched over ranked candidate pools
+        rather than by enumerating pairs; see the comments at each one.
         """
         nonlocal ls_evals, ls_moves, ls_sweeps
         evals = moves = sweeps = 0
+
+        def rank_move(group, s_from, s_to):
+            """Rank nurses by the exact cost of trading `s_from` for `s_to`.
+
+            Either shift may be "R".  This one term is all any same-day move
+            needs from a nurse: a swap adds two of them, a handoff pairs a
+            shift-to-rest term with a rest-to-shift term, and merge/split
+            pair a trade term with a rest term.  Only the POOL best
+            candidates are kept, which bounds the pair scan that follows.
+            """
+            dm1, da1, de1 = SHIFT_COUNTS[s_from]
+            dm2, da2, de2 = SHIFT_COUNTS[s_to]
+            dm = dm2 - dm1
+            da = da2 - da1
+            de = de2 - de1
+            out = []
+            for n in group:
+                c = counts[n]
+                out.append((nurse_cost(c[0] + dm, c[1] + da, c[2] + de)
+                            - nurse_cost(*c), n))
+            out.sort()
+            del out[POOL:]
+            return out
+
         cur = cost
         improved = True
         while improved and cur > target and not timed_out():
@@ -833,29 +902,85 @@ def solve(N, D, N_s, m, a, e, T, days, K, leaves):
                     break
                 workers = [n for n in range(N) if M[n][day] != "R"]
 
-                for i in range(len(workers)):
-                    n1 = workers[i]
-                    for j in range(i + 1, len(workers)):
-                        n2 = workers[j]
-                        s1 = M[n1][day]
-                        s2 = M[n2][day]
-                        if s1 == s2:
-                            continue
-                        evals += 1
-                        delta = swap_delta(counts, n1, s1, n2, s2)
-                        if delta >= 0:
-                            continue
-                        if not swap_legal(M, loads, day, n1, s1, n2, s2):
-                            continue
+                # Swaps.  Exchanging types s1 and s2 changes the objective by
+                #     g(n1, s1->s2) + g(n2, s2->s1)
+                # where g depends only on that nurse and that ordered pair of
+                # types, because the objective is separable per nurse.  So
+                # grouping the day's workers by the shift they hold and
+                # sorting each group by g lets a candidate stop at the first
+                # partner that cannot pay for its own term, and keeping only
+                # the POOL best per group bounds the work per day.
+                #
+                # A day only has m + a + e workers, which is often tiny, and
+                # then building up to twelve ranked lists costs more than
+                # simply scanning the few pairs.  Ranking cannot pay off
+                # before there are more candidates than the pool holds, so
+                # that is exactly the switch-over point.
+                if len(workers) > POOL:
+                    while True:
+                        holders = {}
+                        for n in workers:
+                            s = M[n][day]
+                            if s != "R":
+                                holders.setdefault(s, []).append(n)
+                        ranked = {}
+                        for s1 in holders:
+                            for s2 in holders:
+                                if s1 != s2:
+                                    ranked[(s1, s2)] = rank_move(
+                                        holders[s1], s1, s2)
+
+                        pick = None
+                        limit = 0
+                        for s1, s2 in TYPE_PAIRS:
+                            left = ranked.get((s1, s2))
+                            if not left:
+                                continue
+
+                            def legal(n1, n2, s1=s1, s2=s2):
+                                return swap_legal(M, loads, day, n1, s1,
+                                                  n2, s2)
+
+                            hit, tests = best_ranked_pair(
+                                left, ranked[(s2, s1)], legal, limit)
+                            evals += tests
+                            if hit is not None:
+                                limit = hit[0]
+                                pick = (hit[0], hit[1], s1, hit[2], s2)
+                        if pick is None:
+                            break
+                        delta, n1, s1, n2, s2 = pick
                         swap_commit(M, counts, loads, day, n1, s1, n2, s2)
                         cur += delta
                         moves += 1
                         improved = True
-                        if cur <= target:
-                            ls_evals += evals
-                            ls_moves += moves
-                            ls_sweeps += sweeps
-                            return cur
+                        if cur <= target or timed_out():
+                            break    # rankings are stale now
+                else:
+                    for i in range(len(workers)):
+                        n1 = workers[i]
+                        for j in range(i + 1, len(workers)):
+                            n2 = workers[j]
+                            s1 = M[n1][day]
+                            s2 = M[n2][day]
+                            if s1 == s2:
+                                continue
+                            evals += 1
+                            delta = swap_delta(counts, n1, s1, n2, s2)
+                            if delta >= 0:
+                                continue
+                            if not swap_legal(M, loads, day, n1, s1, n2, s2):
+                                continue
+                            swap_commit(M, counts, loads, day, n1, s1,
+                                        n2, s2)
+                            cur += delta
+                            moves += 1
+                            improved = True
+                if cur <= target:
+                    ls_evals += evals
+                    ls_moves += moves
+                    ls_sweeps += sweeps
+                    return cur
 
                 # Handoffs, ranked instead of scanned pairwise.  The objective
                 # is separable per nurse, so a handoff's delta splits into a
@@ -884,6 +1009,7 @@ def solve(N, D, N_s, m, a, e, T, days, K, leaves):
                                             c2[2] + de) - base2, n2))
                     for bucket in ranked.values():
                         bucket.sort()
+                        del bucket[POOL:]
 
                     applied = False
                     for n1 in workers:
@@ -920,15 +1046,26 @@ def solve(N, D, N_s, m, a, e, T, days, K, leaves):
 
                 if not surg_mask[day]:
                     continue                 # no B possible: nothing to merge
-                # Best improvement here, and the holder lists are rebuilt each
-                # round, because a merge/split changes who works today and
-                # would otherwise leave the lists stale.
+                # Merge and split.  Best improvement is kept for both, with
+                # `limit`/`delta` tightening as candidates are found so that
+                # later ones are pruned harder.  The holder lists are rebuilt
+                # after every committed move because a merge/split changes
+                # who works today.
+                #
+                # The merge scan is left as a direct pair scan: H4 fixes the
+                # day's M and A counts, so it is bounded by m * a and carries
+                # no dependence on N at all.  The split is the one that did
+                # scan all N nurses looking for resters, so its rester side
+                # is ranked and capped - and since a split's delta splits
+                # into a term for the nurse giving up the B and a term for
+                # the rester taking a shift on, ranking is exact here too.
                 while True:
                     delta = 0
                     kind = None
                     hold_m = []
                     hold_a = []
                     hold_b = []
+                    resters = []
                     for n in range(N):
                         s = M[n][day]
                         if s == "M":
@@ -937,6 +1074,8 @@ def solve(N, D, N_s, m, a, e, T, days, K, leaves):
                             hold_a.append(n)
                         elif s == "B":
                             hold_b.append(n)
+                        elif s == "R":
+                            resters.append(n)
 
                     # Merge: one of the pair runs the surgery, the other rests.
                     for n1 in hold_m:
@@ -950,21 +1089,22 @@ def solve(N, D, N_s, m, a, e, T, days, K, leaves):
                                 if not merge_legal(M, loads, day, x, y):
                                     continue
                                 delta, kind = d, (x, sx, y, sy, True)
+
                     # Split: only while a second B keeps H7 satisfied.
                     if len(hold_b) > 1:
-                        for n1 in hold_b:
-                            for n2 in range(N):
-                                if M[n2][day] != "R":
-                                    continue
-                                for sx, sy in (("M", "A"), ("A", "M")):
-                                    evals += 1
-                                    d = split_delta(counts, n1, sx, n2, sy)
-                                    if d >= delta:
-                                        continue
-                                    if not split_legal(M, loads, day, n1, sx,
-                                                       n2, sy):
-                                        continue
-                                    delta, kind = d, (n1, sx, n2, sy, False)
+                        for sx, sy in (("M", "A"), ("A", "M")):
+                            def split_ok(x, y, sx=sx, sy=sy):
+                                return split_legal(M, loads, day, x, sx,
+                                                   y, sy)
+
+                            hit, tests = best_ranked_pair(
+                                rank_move(hold_b, "B", sx),
+                                rank_move(resters, "R", sy),
+                                split_ok, delta)
+                            evals += tests
+                            if hit is not None:
+                                delta = hit[0]
+                                kind = (hit[1], sx, hit[2], sy, False)
                     if kind is None:
                         break
                     x, sx, y, sy, is_merge = kind
@@ -1081,7 +1221,7 @@ def solve(N, D, N_s, m, a, e, T, days, K, leaves):
     soft_first = True
     round_index = 0
     stagnation = 0
-    rebuild_after = 120
+    rebuild_after = REBUILD_AFTER
     while best_cost > target and not timed_out():
         round_index += 1
         if stagnation >= rebuild_after:
