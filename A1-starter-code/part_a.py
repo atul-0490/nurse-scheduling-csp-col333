@@ -402,14 +402,26 @@ def solve(N, D, N_s, m, a, e, T, days, K, leaves):
             if target is None:
                 advanced = False             # forward check failed
             elif target < 0:
+                # Every role is filled: rest all remaining nurses, recurse,
+                # then undo.  The R-application is inlined because it runs for
+                # every idle nurse at every completed day and the apply/undo
+                # call overhead dominated the search.  Resting only clears the
+                # streak (H5) and records the previous shift (H2/H3/H6); it
+                # never touches used/used_total, so no budget bookkeeping is
+                # needed here.
                 rested = []
                 for n in range(N):
                     if not (taken >> n) & 1:
-                        rested.append((n, apply(n, day, "R")))
+                        rested.append((n, prev[n], streak[n]))
+                        A[n][day] = "R"
+                        prev[n] = "R"
+                        streak[n] = 0
                 if search(day + 1):
                     return True
-                for n, old in rested:
-                    undo(n, day, "R", *old)
+                for n, old_prev, old_streak in rested:
+                    A[n][day] = None
+                    prev[n] = old_prev
+                    streak[n] = old_streak
                 advanced = False
             else:
                 rec = pend[target]
