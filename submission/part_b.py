@@ -1,13 +1,9 @@
-"""Part B: a valid roster (H1-H9) that also balances each nurse's shift mix.
+"""Part B: a valid roster (H1 to H9) that also balances each nurse's shift mix.
 
-Structure:
-  1. construct a feasible roster with the Part A day-by-day CSP search, but
-     order candidate nurses by the *exact* marginal soft cost of each shift;
-  2. hill-climb with two coverage-preserving neighbourhoods, evaluating every
-     move in O(1) via the per-nurse decomposition of the objective;
-  3. iterated local search - randomly perturb the best roster and re-descend,
-     with an occasional full rebuild for diversification - until the time
-     budget runs out, always keeping the cheapest valid roster seen.
+First build a feasible roster with the Part A day by day search, ranking
+candidates by the exact soft cost of each shift. Then hill climb with
+coverage preserving moves. Keep perturbing the best roster and redescending
+until time runs out, with occasional full rebuilds for diversity.
 """
 
 import csv
@@ -20,44 +16,34 @@ import time
 if hasattr(int, "bit_count"):
     def popcount(value):
         return value.bit_count()
-else:  # pragma: no cover - Python < 3.10 fallback
+else:  # pragma: no cover  Python before 3.10
     def popcount(value):
         return bin(value).count("1")
 
 
-# Per-run counters, filled in once when solve() returns.  Never printed by
-# this program; a local benchmark harness reads them to compare versions.
+# Filled when solve() returns. Not printed here; a local harness reads them.
 STATS = {}
 
-# (morning, afternoon, evening) contribution of each shift to the objective.
-# A surgical shift spans the morning and the afternoon, so B counts in both.
+# How each shift contributes (morning, afternoon, evening). B covers M and A.
 SHIFT_COUNTS = {"M": (1, 0, 0), "A": (0, 1, 0), "E": (0, 0, 1),
                 "B": (1, 1, 0), "R": (0, 0, 0)}
-# Shift units charged against K (H8).
+# Units charged against K (H8).
 SHIFT_UNITS = {"M": 1, "A": 1, "E": 1, "B": 2, "R": 0}
 
-# Unordered pairs of working shift types, for the same-day swap neighbourhood.
+# Unordered pairs of working shift types for same day swaps.
 TYPE_PAIRS = (("M", "A"), ("M", "E"), ("M", "B"),
               ("A", "E"), ("A", "B"), ("E", "B"))
 
-# How many candidates each local-search ranking keeps.  The rankings are
-# sorted by exact marginal soft cost, so this trades a small chance of missing
-# an improving move for a bound on the work per day.  Measured on the
-# contested instances: 6 loses objective quality, 12 gains nothing over 8.
+# How many candidates each local search ranking keeps. Tuned: 6 is worse, 12
+# gains nothing over 8.
 POOL = 8
 
-# Perturbation rounds without improvement before the ILS gives up on the
-# incumbent and builds a fresh roster instead.  Measured against 25, 40, 80
-# and 120; 60 solved two instances the longer thresholds never escaped.
+# Perturbation rounds without improvement before we rebuild. Tuned against
+# 25, 40, 80, 120; 60 unlocked two instances the longer ones never escaped.
 REBUILD_AFTER = 60
 
-# Random re-starts are "a series of searches from randomly generated initial
-# states" - a finite series, so the series needs a length.  This is it: once
-# this many consecutive re-starts have each been hill-climbed without beating
-# the incumbent, further re-starts are treated as unproductive.  It backs up
-# the objective_floor stop, which only fires when the bound is attainable;
-# on the instances where it is not, this is what stops the run from burning
-# the whole time budget.  Measured against 6, 12 and 50 - see the report.
+# Cap on consecutive fruitless rebuilds. Backs up the objective floor stop for
+# instances where that bound is not reachable. Tuned against 6, 12 and 50.
 MAX_BARREN_RESTARTS = 25
 
 
@@ -89,56 +75,29 @@ def build_leave_matrix(N, D, leaves):
 
 
 def nurse_cost(cm, ca, ce):
-    """One nurse's contribution to the objective.
+    """One nurse's share of the objective.
 
-    The assignment's cost 9 * sum_i (1/3) * sum_shifts (C - mu)^2 collapses,
-    after substituting mu = (cm + ca + ce) / 3, into this integer expression.
-    It is zero exactly when the three counts are equal.
+    After plugging mu = (cm+ca+ce)/3 into the variance form, this is what is
+    left. Zero exactly when the three counts match.
     """
     total = cm + ca + ce
     return 3 * (cm * cm + ca * ca + ce * ce) - total * total
 
 
 def objective_floor(N, D, m, a, e, K):
-    """An admissible estimate of the best objective any valid roster can have.
+    """Lower bound on any valid roster's objective.
 
-    Built the way the course notes build admissible heuristics: relax the
-    problem until it can be solved in closed form, without search, and the
-    optimum of the relaxation is a lower bound on the true optimum.  Here the
-    relaxation drops the leave, adjacency (H2/H3/H5/H6) and integrality
-    requirements and keeps only H4's daily coverage and H8's cap, so every
-    valid roster is still a solution of the relaxation.
+    Drop leave, adjacency and integrality; keep only daily coverage and K.
+    With p = cm minus ca and q = ca minus ce, cost becomes 2*(p^2 + p*q + q^2).
+    Column sums fix P = D*(m minus a) and Q = D*(a minus e), so three bounds
+    follow:
 
-    Rewriting one nurse's cost with p = cm - ca and q = ca - ce gives
+    * the norm bound: cost >= 2*max(|P|, |Q|, |P+Q|)
+    * Jensen: cost >= 2*(P^2 + P*Q + Q^2)/N
+    * load over 3*(K//3) forces at least cost 2 per overloaded nurse
 
-        cost = (cm-ca)^2 + (ca-ce)^2 + (ce-cm)^2 = 2 * (p^2 + p*q + q^2)
-
-    and H4 pins the column sums no matter how many surgical shifts are used,
-    because a B contributes exactly one morning and one afternoon:
-
-        sum_i cm_i = D*m      sum_i ca_i = D*a      sum_i ce_i = D*e
-
-    so sum_i p_i = D*(m-a) = P and sum_i q_i = D*(a-e) = Q are constants.
-    Three bounds follow, each admissible on its own:
-
-    * f(p, q) = p^2 + p*q + q^2 >= max(|p|, |q|, |p+q|) is a norm, so summing
-      and applying the triangle inequality gives cost >= 2*max(|P|,|Q|,|P+Q|);
-    * f is convex, so by Jensen the N nurses cannot beat an even split, giving
-      cost >= 2*(P^2 + P*Q + Q^2)/N;
-    * a nurse's load is cm + ca + ce and the loads sum to the fixed
-      D*(m+a+e).  A zero-cost nurse has cm=ca=ce=t and so load 3t <= K, i.e.
-      at most 3*(K//3).  Whatever load exceeds that must be carried by nurses
-      costing at least 2 each, which bounds how many such nurses there are.
-
-    The notes also give the rule for combining them: the max of admissible
-    heuristics is itself admissible, and dominates each component, so the
-    strongest of the three is returned.  Every individual cost is even, so the
-    total may be rounded up to an even number.
-
-    Reaching this value proves optimality, which lets the search stop instead
-    of spending the whole time budget re-searching ground it has covered.  The
-    relaxation ignores leaves and adjacency, so the bound is often not
-    attainable, and then it simply never fires.
+    Take the max of those (still admissible). Costs are even, so round up to
+    even. Hitting this value means we can stop early.
     """
     if N <= 0 or D <= 0:
         return 0
@@ -152,23 +111,20 @@ def objective_floor(N, D, m, a, e, K):
     if K > balanced_load:
         excess = D * (m + a + e) - N * balanced_load
         if excess > 0:
-            # Every nurse over the balanced ceiling costs at least 2.
+            # Anyone over the balanced ceiling costs at least 2.
             floor = max(floor, -(-excess // (K - balanced_load)))
     return 2 * floor
 
 
 def best_ranked_pair(left, right, legal, limit):
-    """Best-improving legal pair drawn from two ranked candidate lists.
+    """Best improving legal pair from two ranked candidate lists.
 
-    Every same-day neighbourhood moves work between exactly two nurses, and
-    the objective is separable per nurse, so each move's delta is the sum of
-    one term per nurse and each term depends only on that nurse.  `left` and
-    `right` hold ``(term, nurse)`` sorted ascending, so a pair's delta is the
-    sum of the two entries and both scans can stop as soon as that sum can no
-    longer beat `limit`.  Since `right` is sorted, the first *legal* partner
-    for a given left candidate is also its best one.
+    Same day moves touch two nurses and the objective splits per nurse, so
+    delta is just the sum of the two terms. Both lists are sorted ascending,
+    so we can stop once the sum cannot beat limit. The first legal partner on
+    the right is also the best one for that left candidate.
 
-    Returns ``((delta, l, r) or None, legality_tests_performed)``.
+    Returns ((delta, l, r) or None, how many legality tests ran).
     """
     if not left or not right:
         return None, 0
@@ -177,7 +133,7 @@ def best_ranked_pair(left, right, legal, limit):
     smallest = right[0][0]
     for g1, l in left:
         if g1 + smallest >= limit:
-            break            # sorted: no later left candidate can help either
+            break            # sorted: later left entries cannot help
         for g2, r in right:
             delta = g1 + g2
             if delta >= limit:
@@ -209,9 +165,7 @@ def solve(N, D, N_s, m, a, e, T, days, K, leaves):
     for d in range(D - 1, -1, -1):
         s_days_left[d] = s_days_left[d + 1] + (1 if days[d] == "S" else 0)
 
-    # Static per-day availability, computed once: ``free_list[d]`` is every
-    # nurse not on leave that day (H9) and ``surg_mask[d]`` the surgical
-    # nurses among them when d is a surgical day - the only B candidates.
+    # Who is free each day, and which surgical nurses can take B that day.
     bit_of = [1 << n for n in range(N)]
     free_list = []
     surg_mask = []
@@ -242,8 +196,7 @@ def solve(N, D, N_s, m, a, e, T, days, K, leaves):
     node_limit = 0
     truncated = False
     soft_first = False
-    # Stop as soon as this admissible bound is reached: no valid roster can
-    # beat it, so any further search would be wasted time.
+    # Stop once we hit this bound; nothing valid can beat it.
     target = objective_floor(N, D, m, a, e, K)
     total_nodes = 0
     builds = 0
@@ -258,9 +211,7 @@ def solve(N, D, N_s, m, a, e, T, days, K, leaves):
         return time.time() >= deadline
 
     def budget_exceeded():
-        """Sticky stop flag: the clock is only sampled every 256 nodes, so
-        without stickiness an expired deadline would abandon one subtree and
-        let the other 255 calls carry on searching."""
+        """Sticky stop: clock is only sampled every 256 nodes."""
         nonlocal truncated
         if truncated:
             return True
@@ -272,9 +223,7 @@ def solve(N, D, N_s, m, a, e, T, days, K, leaves):
             return True
         return False
 
-    # ------------------------------------------------------------------
-    # Construction: the Part A day-by-day CSP search.
-    # ------------------------------------------------------------------
+    # Construction (same day by day CSP as Part A).
 
     def reset_state():
         nonlocal used_total
@@ -338,12 +287,10 @@ def solve(N, D, N_s, m, a, e, T, days, K, leaves):
         prev[nurse] = old_prev
 
     def role_masks(day):
-        """Bitmask of nurses that may legally take each role on `day`.
+        """Who can legally take each role on this day.
 
-        Leave (H9) and the surgical-nurse / surgical-day restriction on B are
-        pre-baked into ``free_list``/``surg_mask``; what remains to test is
-        H5 (streak), H8 (K), H6 (after B only R/E) and H2/H3 (no morning
-        after a morning or an evening).
+        Leave and B eligibility are already in free_list and surg_mask. Here we
+        only check streak, K, and the adjacency rules.
         """
         mask_b = mask_m = mask_a = mask_e = 0
         smask = surg_mask[day]
@@ -364,23 +311,19 @@ def solve(N, D, N_s, m, a, e, T, days, K, leaves):
         return mask_b, mask_m, mask_a, mask_e
 
     def bounds_ok(day):
-        """Safe lower-bound pruning over the remaining days.
+        """Cheap prune if the remaining days cannot possibly be covered.
 
-        A day always consumes exactly ``m + a + e`` units (B costs two but
-        covers a morning and an afternoon at once), so the unit demand is
-        exact.  Every demand is compared with a strict upper bound on what the
-        nurses can still supply, so only infeasible states get rejected.
+        Each day needs exactly m+a+e units. We only reject truly impossible states.
         """
         window = D - day
         if window <= 0 or day_units == 0:
             return True
         need_units = window * day_units
-        # Cheapest test first: total spare K across all nurses, maintained
-        # incrementally, so hopeless states are rejected before the O(N) pass.
+        # Total spare K first: free and catches hopeless states early.
         if total_capacity - used_total < need_units:
             return False
-        max_work = window - window // 6      # H5: >= floor(window/6) rests
-        morning_cap = (window + 1) // 2      # H2: morning days are non-adjacent
+        max_work = window - window // 6      # H5: at least floor(window/6) rests
+        morning_cap = (window + 1) // 2      # H2: mornings are not adjacent
         cap_units = cap_m = cap_a = cap_e = 0
         for n in range(N):
             remaining = K - used[n]
@@ -391,7 +334,7 @@ def solve(N, D, N_s, m, a, e, T, days, K, leaves):
                 work = max_work
             if work <= 0:
                 continue
-            extra = s_avail[n][day]          # only B days exceed one unit/day
+            extra = s_avail[n][day]          # only B days give more than one unit
             if extra > work:
                 extra = work
             units = work + extra
@@ -404,9 +347,7 @@ def solve(N, D, N_s, m, a, e, T, days, K, leaves):
                 or cap_a < window * a or cap_e < window * e):
             return False
 
-        # H7 needs one B per remaining surgical day; a surgical nurse can
-        # supply at most floor(spare / 2) of them, and only on surgical days
-        # where they are available.
+        # H7: one B per remaining surgical day.
         need_b = s_days_left[day]
         if need_b:
             cap_b = 0
@@ -425,7 +366,7 @@ def solve(N, D, N_s, m, a, e, T, days, K, leaves):
         return True
 
     def b_reserve():
-        """How many further B shifts the surgical nurses could still afford."""
+        """How many more B shifts surgical nurses could still afford."""
         total = 0
         for n in range(N_s):
             spare = K - used[n]
@@ -434,14 +375,11 @@ def solve(N, D, N_s, m, a, e, T, days, K, leaves):
         return total
 
     def candidate_key(shift, guard):
-        """Value ordering for the construction.
+        """Order candidates for construction.
 
-        Load balance (``used``) protects feasibility; the exact marginal soft
-        cost drives quality.  ``guard`` protects H7: spending a one-unit shift
-        on a surgical nurse whose spare capacity is *even* drops
-        floor(spare / 2) by one and so destroys a future B slot, whereas an
-        odd spare capacity costs nothing.  ``soft_first`` swaps the two
-        leading keys so later restarts explore objective-driven rosters.
+        Load protects feasibility; soft cost drives quality. When B is scarce,
+        avoid burning even spare K on ordinary shifts. soft_first flips the
+        two leading keys on later restarts.
         """
         ordinary = shift != "B"
         dm, da, de = SHIFT_COUNTS[shift]
@@ -461,12 +399,10 @@ def solve(N, D, N_s, m, a, e, T, days, K, leaves):
         return key
 
     def pick_group(pend, taken_mask):
-        """Forward check the outstanding groups and pick the tightest one.
+        """Pick the tightest unfilled group, or fail if one cannot be staffed.
 
-        Returns the index of the most-constrained unfilled group, ``-1`` when
-        the day is fully staffed, or ``None`` when it can no longer be
-        staffed.  Slack is recomputed here rather than fixed at the start of
-        the day, so MRV reacts to every individual assignment.
+        Returns the group index, negative one if the day is done, or None if
+        staffing is already impossible.
         """
         free = ~taken_mask
         target = -1
@@ -487,31 +423,20 @@ def solve(N, D, N_s, m, a, e, T, days, K, leaves):
         return target
 
     def place_day(day, pend):
-        """Staff one day, then recurse into the next.
+        """Fill one day, then recurse to the next.
 
-        Each record in ``pend`` is ``[shift, need, cursor, candidates,
-        suffix_masks]``.  Nurses are committed one at a time - instead of
-        enumerating every ``C(len(candidates), need)`` tuple for a group - so
-        forward checking runs after *each* assignment and a partial choice
-        that leaves some group short of candidates is rejected immediately.
+        Each pend record is [shift, need, cursor, candidates, suffix_masks].
+        Assign one nurse at a time so forward checking can kill bad partials
+        early. Candidates stay in increasing order so each set is tried once.
 
-        A group's members are forced to appear at strictly increasing
-        positions in its candidate list, so each *set* of nurses is reached
-        exactly once and the search space is unchanged; this is sound because
-        assignments within a group are commutative.
-
-        The within-day backtracking uses an explicit stack rather than
-        recursion: with up to ``m + a + e`` nurses per day, recursing per
-        nurse made the interpreter stack depth grow with ``D * (m + a + e)``
-        and overflowed it on long horizons.
+        Explicit stack for within day search so deep horizons do not blow the
+        recursion limit.
         """
         nonlocal nodes
         frames = []
         taken = 0
         target = pick_group(pend, taken)
-        # Scanning always resumes at the group's own cursor, never at 0, or
-        # the strictly-increasing-position invariant would break and the same
-        # set of nurses would be re-enumerated in every order.
+        # Always resume from the group's cursor so we do not reshuffle the same set.
         scan = pend[target][2] if target is not None and target >= 0 else 0
 
         while True:
@@ -561,8 +486,7 @@ def solve(N, D, N_s, m, a, e, T, days, K, leaves):
 
             if not frames:
                 return False
-            # Undo the most recent choice and resume that group's scan just
-            # past the position that was tried.
+            # Undo last pick and resume scanning just past it.
             target, need, cursor, p, n, old = frames.pop()
             rec = pend[target]
             undo(n, day, rec[0], *old)
@@ -591,11 +515,8 @@ def solve(N, D, N_s, m, a, e, T, days, K, leaves):
         else:
             low = high = 0
 
-        # Feasibility first: the smallest legal B count is tried first because
-        # B burns two units of K and forces R/E the next day.  Raising the
-        # count is often better for the objective (one B covers a morning and
-        # an afternoon with a single nurse), but that is left to the
-        # merge/split neighbourhood, which can do it without risking H7 or K.
+        # Feasibility first: try the smallest B count. Extra B often helps the
+        # objective later via merge/split, without risking H7 or K here.
         for b in range(low, high + 1):
             pend = []
             for shift, need, mask in (("B", b, mask_b), ("M", m - b, mask_m),
@@ -636,18 +557,12 @@ def solve(N, D, N_s, m, a, e, T, days, K, leaves):
             return found
         return None
 
-    # ------------------------------------------------------------------
-    # Local search.
-    #
-    # Every neighbourhood keeps each day's *coverage* intact, so H4 never
-    # needs re-checking; only the per-nurse constraints can break.  The swap
-    # and handoff moves also keep the exact multiset of shifts, which makes
-    # H7 automatic.  The merge/split pair deliberately changes how many B
-    # shifts a day runs, so it checks H7 explicitly.
-    # ------------------------------------------------------------------
+    # Local search. All neighbourhoods keep daily coverage, so H4 stays ok.
+    # Swap and handoff keep the same shift multiset (H7 automatic). Merge and
+    # split change the B count, so they check H7 themselves.
 
     def adjacency_ok(row, day, shift):
-        """H2, H3 and H6 for `shift` placed at `day` in sequence `row`."""
+        """H2, H3 and H6 for placing shift at day in this row."""
         if day:
             p = row[day - 1]
             if p == "B":
@@ -665,7 +580,7 @@ def solve(N, D, N_s, m, a, e, T, days, K, leaves):
         return True
 
     def rest_window_ok(row, day):
-        """H5: no all-working six-day window running through `day`."""
+        """H5: no six day all work window through this day."""
         start = day - 5
         if start < 0:
             start = 0
@@ -680,7 +595,7 @@ def solve(N, D, N_s, m, a, e, T, days, K, leaves):
         return True
 
     def swap_delta(counts, n1, s1, n2, s2):
-        """Objective change from exchanging two working nurses' shifts."""
+        """Objective change from swapping two working nurses' shifts."""
         m1, a1, e1 = SHIFT_COUNTS[s1]
         m2, a2, e2 = SHIFT_COUNTS[s2]
         c1 = counts[n1]
@@ -690,7 +605,7 @@ def solve(N, D, N_s, m, a, e, T, days, K, leaves):
                 - nurse_cost(*c1) - nurse_cost(*c2))
 
     def swap_legal(M, loads, day, n1, s1, n2, s2):
-        """Both nurses already work today, so H5 and H9 cannot break here."""
+        """Both already work today, so H5 and H9 cannot break here."""
         if s2 == "B" and n1 >= N_s:
             return False
         if s1 == "B" and n2 >= N_s:
@@ -716,7 +631,7 @@ def solve(N, D, N_s, m, a, e, T, days, K, leaves):
         M[n2][day] = s1
 
     def handoff_delta(counts, n1, n2, shift):
-        """Objective change from moving `shift` from a worker to a rester."""
+        """Objective change from moving shift from a worker to a rester."""
         dm, da, de = SHIFT_COUNTS[shift]
         c1 = counts[n1]
         c2 = counts[n2]
@@ -725,7 +640,7 @@ def solve(N, D, N_s, m, a, e, T, days, K, leaves):
                 - nurse_cost(*c1) - nurse_cost(*c2))
 
     def handoff_legal(M, loads, day, n2, shift):
-        """The receiving nurse must be free and keep a rest in every window."""
+        """Receiver must be free and keep a rest in every window."""
         if on_leave[n2][day]:
             return False
         if shift == "B" and n2 >= N_s:
@@ -735,7 +650,7 @@ def solve(N, D, N_s, m, a, e, T, days, K, leaves):
         row = M[n2]
         if not adjacency_ok(row, day, shift):
             return False
-        row[day] = shift                 # H5 needs the tentative row
+        row[day] = shift                 # try it for the H5 check
         ok = rest_window_ok(row, day)
         row[day] = "R"
         return ok
@@ -752,18 +667,13 @@ def solve(N, D, N_s, m, a, e, T, days, K, leaves):
         M[n1][day] = "R"
         M[n2][day] = shift
 
-    # -- merge / split: the only moves that change a day's B count ----------
-    #
-    # A surgical shift covers one morning *and* one afternoon with a single
-    # nurse, so an (M, A) pair held by two nurses and a single B are
-    # interchangeable as far as H4 is concerned.  Merging costs one extra unit
-    # of K but takes a whole nurse out of the day, which is usually a large
-    # objective win; splitting is the inverse.  Neither is reachable by any
-    # coverage-preserving permutation of a day, which is why the search
-    # stalled without them.
+    # Merge / split: only moves that change a day's B count.
+    # An (M, A) pair and a single B cover the same H4 slots. Merge frees a
+    # nurse (usually a big soft win); split is the inverse. Plain swaps cannot
+    # reach these.
 
     def merge_delta(counts, n1, s1, n2, s2):
-        """Objective change from n1 taking B on its own while n2 rests."""
+        """Cost change when n1 takes B alone and n2 rests."""
         c1 = counts[n1]
         c2 = counts[n2]
         m1, a1, e1 = SHIFT_COUNTS[s1]
@@ -773,11 +683,9 @@ def solve(N, D, N_s, m, a, e, T, days, K, leaves):
                 - nurse_cost(*c1) - nurse_cost(*c2))
 
     def merge_legal(M, loads, day, n1, n2):
-        """n1 must be able to run a surgery today and afford the extra unit.
+        """n1 must be able to run surgery today and afford one extra unit.
 
-        n2 only loses work, which can never break a constraint.  n1 goes from
-        a one-unit shift to the two-unit B, so H8 needs one spare unit, and B
-        restricts the following day to R or E (H6).
+        n2 only loses work. n1 goes from one unit to B, so H8 and H6 matter.
         """
         if not surg_mask[day] & bit_of[n1]:
             return False
@@ -798,7 +706,7 @@ def solve(N, D, N_s, m, a, e, T, days, K, leaves):
         M[n2][day] = "R"
 
     def split_delta(counts, n1, s1, n2, s2):
-        """Objective change from n1's B becoming s1 with resting n2 on s2."""
+        """Cost change when n1's B becomes s1 and resting n2 takes s2."""
         c1 = counts[n1]
         c2 = counts[n2]
         m1, a1, e1 = SHIFT_COUNTS[s1]
@@ -808,7 +716,7 @@ def solve(N, D, N_s, m, a, e, T, days, K, leaves):
                 - nurse_cost(*c1) - nurse_cost(*c2))
 
     def split_legal(M, loads, day, n1, s1, n2, s2):
-        """n1 drops to a one-unit shift; n2 picks up the complementary one."""
+        """n1 drops to a one unit shift; n2 picks up the other half."""
         if not adjacency_ok(M[n1], day, s1):
             return False
         if on_leave[n2][day] or loads[n2] + 1 > K:
@@ -816,7 +724,7 @@ def solve(N, D, N_s, m, a, e, T, days, K, leaves):
         row = M[n2]
         if not adjacency_ok(row, day, s2):
             return False
-        row[day] = s2                    # H5 needs the tentative row
+        row[day] = s2                    # try it for the H5 check
         ok = rest_window_ok(row, day)
         row[day] = "R"
         return ok
@@ -834,25 +742,18 @@ def solve(N, D, N_s, m, a, e, T, days, K, leaves):
         M[n2][day] = s2
 
     def local_improve(M, counts, loads, cost):
-        """Descend to a local optimum of the same-day neighbourhoods.
+        """Descend with same day neighbourhoods until stuck.
 
-        The O(1) delta is evaluated first and the more expensive legality test
-        only runs for moves that actually improve the objective.
-
-        All three neighbourhoods are searched over ranked candidate pools
-        rather than by enumerating pairs; see the comments at each one.
+        Check the O(1) delta first; only legality test improving moves. All
+        three neighbourhoods use ranked pools rather than full pair scans.
         """
         nonlocal ls_evals, ls_moves, ls_sweeps
         evals = moves = sweeps = 0
 
         def rank_move(group, s_from, s_to):
-            """Rank nurses by the exact cost of trading `s_from` for `s_to`.
+            """Rank nurses by the exact cost of trading s_from for s_to.
 
-            Either shift may be "R".  This one term is all any same-day move
-            needs from a nurse: a swap adds two of them, a handoff pairs a
-            shift-to-rest term with a rest-to-shift term, and merge/split
-            pair a trade term with a rest term.  Only the POOL best
-            candidates are kept, which bounds the pair scan that follows.
+            Either side may be R. Keep only the POOL best for the pair scan.
             """
             dm1, da1, de1 = SHIFT_COUNTS[s_from]
             dm2, da2, de2 = SHIFT_COUNTS[s_to]
@@ -878,20 +779,9 @@ def solve(N, D, N_s, m, a, e, T, days, K, leaves):
                     break
                 workers = [n for n in range(N) if M[n][day] != "R"]
 
-                # Swaps.  Exchanging types s1 and s2 changes the objective by
-                #     g(n1, s1->s2) + g(n2, s2->s1)
-                # where g depends only on that nurse and that ordered pair of
-                # types, because the objective is separable per nurse.  So
-                # grouping the day's workers by the shift they hold and
-                # sorting each group by g lets a candidate stop at the first
-                # partner that cannot pay for its own term, and keeping only
-                # the POOL best per group bounds the work per day.
-                #
-                # A day only has m + a + e workers, which is often tiny, and
-                # then building up to twelve ranked lists costs more than
-                # simply scanning the few pairs.  Ranking cannot pay off
-                # before there are more candidates than the pool holds, so
-                # that is exactly the switch-over point.
+                # Swaps. Delta splits per nurse, so rank each type pair and stop
+                # early. On tiny days a full scan is cheaper than building ranks,
+                # so we only rank once there are more workers than POOL.
                 if len(workers) > POOL:
                     while True:
                         holders = {}
@@ -931,7 +821,7 @@ def solve(N, D, N_s, m, a, e, T, days, K, leaves):
                         moves += 1
                         improved = True
                         if cur <= target or timed_out():
-                            break    # rankings are stale now
+                            break    # rankings are stale
                 else:
                     for i in range(len(workers)):
                         n1 = workers[i]
@@ -958,15 +848,8 @@ def solve(N, D, N_s, m, a, e, T, days, K, leaves):
                     ls_sweeps += sweeps
                     return cur
 
-                # Handoffs, ranked instead of scanned pairwise.  The objective
-                # is separable per nurse, so a handoff's delta splits into a
-                # loss for the nurse giving the shift up and a gain for the
-                # one taking it on, and the gain depends only on the receiver
-                # and the shift type.  Ranking the resting nurses once per
-                # shift type therefore lets each giver stop at the first
-                # receiver that cannot pay for its loss.  That yields exactly
-                # the same improving moves as the full N^2 scan; on a wide
-                # roster it is dramatically cheaper.
+                # Handoffs. Rank resters once per shift type so each giver can
+                # stop at the first receiver that cannot cover the loss.
                 while True:
                     ranked = {}
                     for n2 in range(N):
@@ -999,7 +882,7 @@ def solve(N, D, N_s, m, a, e, T, days, K, leaves):
                         for gain, n2 in ranked.get(shift, ()):
                             delta = lose + gain
                             if delta >= 0:
-                                break        # sorted: no later one can help
+                                break        # sorted: later ones cannot help
                             evals += 1
                             if not handoff_legal(M, loads, day, n2, shift):
                                 continue
@@ -1011,7 +894,7 @@ def solve(N, D, N_s, m, a, e, T, days, K, leaves):
                             applied = True
                             break
                         if applied:
-                            break            # rankings are stale now
+                            break            # rankings are stale
                     if not applied or cur <= target or timed_out():
                         break
                 if cur <= target:
@@ -1021,20 +904,10 @@ def solve(N, D, N_s, m, a, e, T, days, K, leaves):
                     return cur
 
                 if not surg_mask[day]:
-                    continue                 # no B possible: nothing to merge
-                # Merge and split.  Best improvement is kept for both, with
-                # `limit`/`delta` tightening as candidates are found so that
-                # later ones are pruned harder.  The holder lists are rebuilt
-                # after every committed move because a merge/split changes
-                # who works today.
-                #
-                # The merge scan is left as a direct pair scan: H4 fixes the
-                # day's M and A counts, so it is bounded by m * a and carries
-                # no dependence on N at all.  The split is the one that did
-                # scan all N nurses looking for resters, so its rester side
-                # is ranked and capped - and since a split's delta splits
-                # into a term for the nurse giving up the B and a term for
-                # the rester taking a shift on, ranking is exact here too.
+                    continue                 # no B possible
+                # Merge and split. Keep the best improvement; rebuild holder
+                # lists after each commit. Merge is a small m*a scan. Split
+                # ranks the rester side so it stays cheap.
                 while True:
                     delta = 0
                     kind = None
@@ -1053,7 +926,7 @@ def solve(N, D, N_s, m, a, e, T, days, K, leaves):
                         elif s == "R":
                             resters.append(n)
 
-                    # Merge: one of the pair runs the surgery, the other rests.
+                    # Merge: one of the pair runs surgery, the other rests.
                     for n1 in hold_m:
                         for n2 in hold_a:
                             for x, sx, y, sy in ((n1, "M", n2, "A"),
@@ -1066,7 +939,7 @@ def solve(N, D, N_s, m, a, e, T, days, K, leaves):
                                     continue
                                 delta, kind = d, (x, sx, y, sy, True)
 
-                    # Split: only while a second B keeps H7 satisfied.
+                    # Split only while a second B still keeps H7.
                     if len(hold_b) > 1:
                         for sx, sy in (("M", "A"), ("A", "M")):
                             def split_ok(x, y, sx=sx, sy=sy):
@@ -1107,12 +980,9 @@ def solve(N, D, N_s, m, a, e, T, days, K, leaves):
     def perturb(M, counts, loads, cost, strength):
         """Kick the roster with random legal swaps.
 
-        Cost-neutral swaps are taken in preference to cost-increasing ones.
-        The objective moves in steps of two and huge plateaus of equal-cost
-        rosters exist, so drifting sideways across a plateau relocates the
-        descent to a genuinely different basin, whereas a purely random kick
-        is usually just undone by the very next descent.  Uphill swaps are
-        still accepted sometimes, which is what escapes a closed plateau.
+        Prefer flat moves over uphill ones. Plateaus are huge, so sideways
+        drift lands in a different basin; a random kick usually gets undone
+        on the next descent. Occasional uphill swaps escape a closed plateau.
         """
         if D == 0:
             return cost
@@ -1144,29 +1014,15 @@ def solve(N, D, N_s, m, a, e, T, days, K, leaves):
         return cur
 
     def anneal_kick(M, counts, loads, cost, temp, steps):
-        """Simulated-annealing burst on the incumbent (AIMA 4.1).
+        """Short simulated annealing burst on the incumbent (AIMA 4.1).
 
-        `perturb` only ever drifts sideways or takes the occasional uphill
-        swap before the descent pulls it straight back, so a basin whose rim
-        is more than one move high is closed to it - and the residual
-        suboptimal instances are exactly those.  This is the same stochastic
-        hill-climbing extended with the Metropolis rule: a random legal swap
-        or handoff is accepted outright when it does not raise the objective
-        and, when it does, with probability exp(-delta / temp).  A run of
-        uphill moves can therefore be strung together, which is what walks
-        the roster over the rim.  The temperature cools across the burst and
-        the caller descends afterwards, so every excursion ends in
-        intensification.
-
-        Only the incumbent is walked - unlike widening the search into a
-        beam, no part of the time budget is taken away from it.
+        Perturb alone cannot climb a rim taller than one move. Accept uphill
+        swaps or handoffs with Metropolis, cool across the burst, then let
+        the caller descend again.
         """
         if D == 0:
             return cost
-        # Which nurses work a given day only changes on a handoff, so the
-        # day's rosters are built once per burst and patched in place.
-        # Rescanning all N nurses on every step is what would otherwise make
-        # the burst cost O(N) a move for no information gained.
+        # Cache who works each day; only handoffs change that.
         day_workers = []
         day_resters = []
         for day in range(D):
@@ -1239,14 +1095,10 @@ def solve(N, D, N_s, m, a, e, T, days, K, leaves):
             loads.append(u)
         return counts, loads, sum(nurse_cost(*c) for c in counts)
 
-    # ------------------------------------------------------------------
     # Driver
-    # ------------------------------------------------------------------
 
-    # A depth-first pass can sink into a subtree doomed by a later day, so
-    # each attempt gets a budget of a few dozen root-to-leaf constructions and
-    # then restarts with different tie-breaking.  The budget grows without
-    # bound, so an attempt that finishes inside it proves infeasibility.
+    # Restarts with a growing node budget. If an attempt finishes inside the
+    # limit, the instance is infeasible.
     pass_cost = (D + 1) * (day_units + 2) + 8
     build_limit = max(500, 40 * pass_cost)
     roster = construct(build_limit)
@@ -1270,10 +1122,8 @@ def solve(N, D, N_s, m, a, e, T, days, K, leaves):
     best_loads = loads[:]
     best_cost = cost
 
-    # Iterated local search.  Perturbing the incumbent keeps the progress
-    # already made, which is far more productive than rebuilding from
-    # scratch, so a rebuild is only used once perturbation has clearly
-    # stopped paying off.  The seed is fixed so runs stay reproducible.
+    # Iterated local search. Prefer perturbing the incumbent; rebuild only
+    # once perturbation stops helping. Fixed seed for reproducibility.
     soft_first = True
     round_index = 0
     stagnation = 0
@@ -1282,9 +1132,7 @@ def solve(N, D, N_s, m, a, e, T, days, K, leaves):
     while best_cost > target and barren < MAX_BARREN_RESTARTS and not timed_out():
         round_index += 1
         if stagnation >= rebuild_after:
-            # Diversify hardest: a completely fresh roster, built with the
-            # opposite construction priority.  This is one re-start in the
-            # series, so a fruitless one counts against the budget above.
+            # Fresh roster with flipped construction priority.
             rng.shuffle(noise)
             soft_first = not soft_first
             stagnation = 0
@@ -1299,17 +1147,11 @@ def solve(N, D, N_s, m, a, e, T, days, K, leaves):
             counts = best_counts[:]
             loads = best_loads[:]
             if stagnation < 10:
-                # Recent progress: a gentle random kick, then descend.  This
-                # is what already solves the easy instances, so it is left
-                # alone while it is still paying off.
+                # Still making progress: light random kick, then descend.
                 cost = perturb(work, counts, loads, best_cost,
                                2 + rng.randrange(3))
             else:
-                # Stuck: escalate to a simulated-annealing burst, which can
-                # string uphill moves together and climb out of the basin
-                # that a one-move kick keeps falling back into.  The
-                # temperature rises the longer the descent keeps returning
-                # to the same optimum.
+                # Stuck: anneal so we can climb out of the basin.
                 temp = 1.5 if stagnation < 40 else 3.0
                 cost = anneal_kick(work, counts, loads, best_cost, temp,
                                    max(40, 6 * (N + D)))
@@ -1320,7 +1162,7 @@ def solve(N, D, N_s, m, a, e, T, days, K, leaves):
             best_counts = counts[:]
             best_loads = loads[:]
             stagnation = 0
-            barren = 0          # the series is paying off again
+            barren = 0          # progress again
         else:
             stagnation += 1
 

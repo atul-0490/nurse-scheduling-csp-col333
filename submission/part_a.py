@@ -1,10 +1,9 @@
-"""Part A: build a nurse roster that satisfies the hard constraints H1-H9.
+"""Part A: build a nurse roster that meets hard constraints H1 to H9.
 
-The search is a day-by-day CSP: for each day we decide how many surgical (B)
-shifts to run, turn the exact coverage requirement into a list of role groups
-(B, M, A, E with multiplicities), choose a set of nurses for each group, rest
-everybody else, and recurse into the next day.  Building H4 into the day
-construction means coverage is never violated and never has to be repaired.
+We fill the roster one day at a time. For each day we pick how many surgical
+B shifts to run, turn the coverage need into role groups, assign nurses to
+those groups, rest everyone else, then move on. Coverage is enforced while
+building the day, so it never has to be patched later.
 """
 
 import csv
@@ -16,13 +15,12 @@ import time
 if hasattr(int, "bit_count"):
     def popcount(value):
         return value.bit_count()
-else:  # pragma: no cover - Python < 3.10 fallback
+else:  # pragma: no cover  Python before 3.10
     def popcount(value):
         return bin(value).count("1")
 
 
-# Per-run counters, filled in once when solve() returns.  Never printed by
-# this program; a local benchmark harness reads them to compare versions.
+# Filled when solve() returns. Not printed here; a local harness reads them.
 STATS = {}
 
 
@@ -57,9 +55,7 @@ def solve(N, D, N_s, m, a, e, T, days, K, leaves):
     on_leave = build_leave_matrix(N, D, leaves)
     day_units = m + a + e
 
-    # Suffix counts for the capacity bounds: days from `day` onwards on which a
-    # nurse is not on leave, and how many of those are surgical days (the only
-    # days where the 2-unit B shift is possible).
+    # From each day onward: free days left, and how many of those are surgical.
     avail = [[0] * (D + 1) for _ in range(N)]
     s_avail = [[0] * (D + 1) for _ in range(N)]
     for n in range(N):
@@ -75,12 +71,7 @@ def solve(N, D, N_s, m, a, e, T, days, K, leaves):
     for d in range(D - 1, -1, -1):
         s_days_left[d] = s_days_left[d + 1] + (1 if days[d] == "S" else 0)
 
-    # Static per-day availability, computed once.  ``free_list[d]`` is every
-    # nurse not on leave on day d (H9) and ``surg_mask[d]`` the surgical
-    # nurses among them when d is a surgical day - the only B candidates.  The
-    # hot role-mask pass then only has to test the *dynamic* state (K, streak,
-    # previous shift) instead of re-reading leave and nurse-type data at every
-    # search node.
+    # Who is free each day, and which surgical nurses can take B that day.
     bit_of = [1 << n for n in range(N)]
     free_list = []
     surg_mask = []
@@ -112,11 +103,10 @@ def solve(N, D, N_s, m, a, e, T, days, K, leaves):
     noise = list(range(N))
 
     def budget_exceeded():
-        """True once this attempt must stop; records that it was cut short.
+        """True when this attempt should stop.
 
-        The flag is sticky: the clock is only sampled every 256 nodes, so
-        without stickiness an expired deadline would abandon a single subtree
-        and let the other 255 calls carry on searching.
+        Sticky on purpose: we only check the clock every 256 nodes, so without
+        that a timed out subtree could quit while siblings keep searching.
         """
         nonlocal truncated
         if truncated:
@@ -168,13 +158,10 @@ def solve(N, D, N_s, m, a, e, T, days, K, leaves):
         return {f"N{n}_{d}": A[n][d] for n in range(N) for d in range(D)}
 
     def role_masks(day):
-        """Bitmask of nurses that may legally take each role on `day`.
+        """Who can legally take each role on this day.
 
-        One pass, no per-cell function calls, because this runs at every day
-        node.  Leave (H9) and the surgical-nurse/surgical-day restriction on B
-        are pre-baked into ``free_list``/``surg_mask``; what is left to test is
-        H5 (streak), H8 (K), H6 (after B only R/E), H2 (no morning after a
-        morning) and H3 (no morning after an evening).
+        Leave and B eligibility are already baked into free_list and surg_mask.
+        Here we only check streak, K, and the adjacency rules.
         """
         mask_b = mask_m = mask_a = mask_e = 0
         smask = surg_mask[day]
@@ -188,36 +175,31 @@ def solve(N, D, N_s, m, a, e, T, days, K, leaves):
                 else:
                     mask_e |= bit
                     mask_a |= bit
-                    if p != "M" and p != "E":   # H2 and H3 block morning work
+                    if p != "M" and p != "E":   # H2/H3: no morning after M or E
                         mask_m |= bit
                         if (smask & bit) and used[n] <= k_for_b:
                             mask_b |= bit
         return mask_b, mask_m, mask_a, mask_e
 
     def bounds_ok(day):
-        """Safe global lower-bound pruning on the remaining days.
+        """Cheap prune if the remaining days cannot possibly be covered.
 
-        A day always consumes exactly ``m + a + e`` shift units: B costs two
-        units but simultaneously covers one morning and one afternoon, so the
-        remaining unit demand is exact rather than an estimate.  Each per-shift
-        demand is compared against a strict upper bound on what the nurses can
-        still supply, so this can only reject genuinely infeasible states.
+        Each day needs exactly m+a+e units. We compare that against what nurses
+        can still supply, so we only reject states that are truly impossible.
         """
         window = D - day
         if window <= 0 or day_units == 0:
             return True
         need_units = window * day_units
-        # Cheapest test first: total spare K over all nurses, maintained
-        # incrementally, so hopeless states are rejected without the O(N)
-        # pass below.  Weaker than the per-nurse bound but free.
+        # Total spare K first: free and catches hopeless states early.
         if total_capacity - used_total < need_units:
             return False
         need_m = window * m
         need_a = window * a
         need_e = window * e
-        # H5 forces at least floor(window / 6) rest days inside the window.
+        # H5 forces at least floor(window/6) rests in the window.
         max_work = window - window // 6
-        # H2 keeps morning-type days non-adjacent, so at most ceil(window / 2).
+        # H2: mornings cannot be adjacent, so at most ceil(window/2).
         morning_cap = (window + 1) // 2
         cap_units = cap_m = cap_a = cap_e = 0
         for n in range(N):
@@ -229,7 +211,7 @@ def solve(N, D, N_s, m, a, e, T, days, K, leaves):
                 work = max_work
             if work <= 0:
                 continue
-            # Extra units beyond one per worked day can only come from B days.
+            # Extra units beyond one per day only come from B.
             extra = s_avail[n][day]
             if extra > work:
                 extra = work
@@ -243,9 +225,8 @@ def solve(N, D, N_s, m, a, e, T, days, K, leaves):
                 and cap_a >= need_a and cap_e >= need_e):
             return False
 
-        # H7 needs one B per remaining surgical day.  A surgical nurse can
-        # supply at most floor(remaining / 2) of them (B costs two units), and
-        # only on surgical days where they are not on leave.
+        # H7: one B per remaining surgical day. Each surgical nurse can supply
+        # at most floor(remaining/2) of them, and only on free surgical days.
         need_b = s_days_left[day]
         if need_b:
             cap_b = 0
@@ -264,7 +245,7 @@ def solve(N, D, N_s, m, a, e, T, days, K, leaves):
         return True
 
     def b_reserve():
-        """How many further B shifts the surgical nurses could still afford."""
+        """How many more B shifts surgical nurses could still afford."""
         total = 0
         for n in range(N_s):
             spare = K - used[n]
@@ -273,16 +254,11 @@ def solve(N, D, N_s, m, a, e, T, days, K, leaves):
         return total
 
     def candidate_key(shift, guard):
-        """Value ordering: balance load first, protect future B shifts second.
+        """Prefer lighter load; when B is scarce, protect future surgeries.
 
-        ``used`` comes first because K is almost always the binding resource.
-        The handicap protects H7: every remaining surgical day still needs a
-        nurse holding two spare units.  Giving an ordinary (one-unit) shift to
-        a surgical nurse whose spare capacity is *even* drops
-        ``floor(spare / 2)`` by one and therefore destroys one future B slot,
-        while an odd spare capacity costs nothing.  So once the reserve gets
-        tight we prefer to spend odd-capacity nurses on M/A/E and leave the
-        even-capacity ones free to run surgeries.
+        Giving a one unit shift to a surgical nurse with even spare K burns a
+        future B slot. Prefer odd spare nurses for ordinary shifts when the
+        reserve is tight.
         """
         ordinary = shift != "B"
         def key(n):
@@ -295,13 +271,11 @@ def solve(N, D, N_s, m, a, e, T, days, K, leaves):
         return key
 
     def pick_group(pend, taken_mask):
-        """Forward check the outstanding groups and pick the tightest one.
+        """Pick the tightest unfilled group, or fail if one cannot be staffed.
 
-        Returns the index of the most-constrained unfilled group, ``-1`` when
-        the day is fully staffed, or ``None`` when it can no longer be staffed.
-        Slack is recomputed here rather than fixed at the start of the day, so
-        MRV reacts to every individual assignment: a group whose candidates
-        keep getting consumed becomes the bottleneck and is filled next.
+        Returns the group index, negative one if the day is done, or None if
+        staffing is already impossible. Slack is recomputed after each pick so
+        MRV stays up to date.
         """
         free = ~taken_mask
         target = -1
@@ -322,48 +296,29 @@ def solve(N, D, N_s, m, a, e, T, days, K, leaves):
         return target
 
     def place_day(day, pend):
-        """Staff one day, then recurse into the next.
+        """Fill one day, then recurse to the next.
 
-        Each record in ``pend`` is ``[shift, need, cursor, candidates,
-        suffix_masks]``.  Nurses are committed one at a time - instead of
-        enumerating every ``C(len(candidates), need)`` tuple for a group - so
-        forward checking runs after *each* assignment and a partial choice
-        that leaves some group without enough candidates is rejected
-        immediately rather than after the whole group has been filled.
+        Each pend record is [shift, need, cursor, candidates, suffix_masks].
+        We assign nurses one by one so forward checking can kill a bad partial
+        choice early. Candidates are taken in increasing order so each set is
+        tried once.
 
-        A group's members are forced to appear at strictly increasing
-        positions in its candidate list, so each *set* of nurses is still
-        reached exactly once: the search space is identical to the one
-        ``combinations`` enumerated.  This is sound because assignments within
-        a group are commutative.  ``suffix_masks[cursor]`` is the set of
-        candidates still open to the group under that restriction.
-
-        The within-day backtracking runs on an explicit stack rather than by
-        recursion: there are up to ``m + a + e`` nurses to place per day, so
-        recursing per nurse made the interpreter stack depth grow with
-        ``D * (m + a + e)`` and overflowed it on long horizons.  Iterating
-        keeps it at a couple of frames per day.
+        Within day search uses an explicit stack so deep horizons do not blow
+        the interpreter recursion limit.
         """
         nonlocal nodes
         frames = []
         taken = 0
         target = pick_group(pend, taken)
-        # Scanning always resumes at the group's own cursor, never at 0, or
-        # the strictly-increasing-position invariant would break and the same
-        # set of nurses would be re-enumerated in every order.
+        # Always resume from the group's cursor so we do not reshuffle the same set.
         scan = pend[target][2] if target is not None and target >= 0 else 0
 
         while True:
             if target is None:
                 advanced = False             # forward check failed
             elif target < 0:
-                # Every role is filled: rest all remaining nurses, recurse,
-                # then undo.  The R-application is inlined because it runs for
-                # every idle nurse at every completed day and the apply/undo
-                # call overhead dominated the search.  Resting only clears the
-                # streak (H5) and records the previous shift (H2/H3/H6); it
-                # never touches used/used_total, so no budget bookkeeping is
-                # needed here.
+                # Day is full: rest the rest, recurse, then undo.
+                # Rest is inlined; it only clears streak and updates prev.
                 rested = []
                 for n in range(N):
                     if not (taken >> n) & 1:
@@ -382,7 +337,7 @@ def solve(N, D, N_s, m, a, e, T, days, K, leaves):
                 rec = pend[target]
                 need = rec[1]
                 cands = rec[3]
-                # `need` increasing positions must still fit from here on.
+                # Need this many more slots from here on.
                 stop = len(cands) - need + 1
                 advanced = False
                 p = scan
@@ -413,8 +368,7 @@ def solve(N, D, N_s, m, a, e, T, days, K, leaves):
 
             if not frames:
                 return False
-            # Undo the most recent choice and resume that group's scan just
-            # past the position that was tried.
+            # Undo last pick and resume scanning just past it.
             target, need, cursor, p, n, old = frames.pop()
             rec = pend[target]
             undo(n, day, rec[0], *old)
@@ -435,14 +389,11 @@ def solve(N, D, N_s, m, a, e, T, days, K, leaves):
             return False
 
         mask_b, mask_m, mask_a, mask_e = role_masks(day)
-        # Only protect the B reserve once it is actually scarce; while it is
-        # plentiful the handicap would just distort load balancing.
+        # Only guard the B reserve when it is actually scarce.
         need_b = s_days_left[day]
         guard = need_b > 0 and b_reserve() < 3 * need_b
         if days[day] == "S":
-            # H7: a surgical day needs at least one B.  Smallest count first -
-            # B burns two units of K and forces R/E the next day, so extra B
-            # shifts only make later days harder.
+            # H7 needs at least one B. Try small counts first; B is expensive.
             low = 1
             high = min(m, a, popcount(mask_b))
         else:
@@ -459,8 +410,7 @@ def solve(N, D, N_s, m, a, e, T, days, K, leaves):
                     break
                 cands = [n for n in range(N) if (mask >> n) & 1]
                 cands.sort(key=candidate_key(shift, guard))
-                # suffix[p] = candidates from position p onwards, so the group
-                # can be forward checked in O(1) once its cursor has advanced.
+                # suffix[p]: candidates from position p onward for O(1) checks.
                 suffix = [0] * (len(cands) + 1)
                 acc = 0
                 for i in range(len(cands) - 1, -1, -1):
@@ -475,14 +425,9 @@ def solve(N, D, N_s, m, a, e, T, days, K, leaves):
                 return False
         return False
 
-    # Randomized restarts with a geometrically growing node budget.  A single
-    # depth-first pass can sink into a subtree that is doomed by a later day,
-    # and because the day-level branching is huge it would grind through
-    # millions of same-day variants before ever revising the real culprit.
-    # Restarting with different tie-breaking escapes that far more cheaply, so
-    # the first budget is only a few dozen root-to-leaf constructions.  The
-    # budget still grows without bound, so if an attempt finishes without
-    # hitting it the instance is provably infeasible and we stop immediately.
+    # Restarts with a growing node budget. One deep dive can get stuck; reshuffling
+    # noise escapes cheaper. If an attempt finishes without hitting the limit, the
+    # instance is infeasible and we stop.
     pass_cost = (D + 1) * (day_units + 2) + 8
     node_limit = max(500, 40 * pass_cost)
     attempt = 0
