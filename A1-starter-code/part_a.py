@@ -53,47 +53,6 @@ def build_leave_matrix(N, D, leaves):
     return on_leave
 
 
-def groups_ok(items):
-    """Exact feasibility test for one day's outstanding role demands.
-
-    ``items`` is a list of ``(demand, candidate_mask)`` pairs, one per role
-    group, with unavailable nurses already cleared from the masks.  Nurses
-    inside a group are interchangeable, so by the deficiency form of Hall's
-    theorem distinct nurses can be found for every group if and only if, for
-    *every* subset of groups, the summed demand does not exceed the size of
-    the union of their candidate sets.  The test is exact: it never rejects a
-    day that could actually be staffed.
-
-    A day has at most four groups (B, M, A, E), so the subsets are unrolled -
-    this runs after every single nurse assignment and a generic loop over
-    ``1 << count`` bitmasks was measurably slower.  Single-group subsets are
-    checked by the caller, which needs those counts anyway.
-    """
-    count = len(items)
-    if count < 2:
-        return True
-    n0, m0 = items[0]
-    n1, m1 = items[1]
-    if n0 + n1 > popcount(m0 | m1):
-        return False
-    if count == 2:
-        return True
-    n2, m2 = items[2]
-    if (n0 + n2 > popcount(m0 | m2) or n1 + n2 > popcount(m1 | m2)
-            or n0 + n1 + n2 > popcount(m0 | m1 | m2)):
-        return False
-    if count == 3:
-        return True
-    n3, m3 = items[3]
-    return not (n0 + n3 > popcount(m0 | m3)
-                or n1 + n3 > popcount(m1 | m3)
-                or n2 + n3 > popcount(m2 | m3)
-                or n0 + n1 + n3 > popcount(m0 | m1 | m3)
-                or n0 + n2 + n3 > popcount(m0 | m2 | m3)
-                or n1 + n2 + n3 > popcount(m1 | m2 | m3)
-                or n0 + n1 + n2 + n3 > popcount(m0 | m1 | m2 | m3))
-
-
 def solve(N, D, N_s, m, a, e, T, days, K, leaves):
     on_leave = build_leave_matrix(N, D, leaves)
     day_units = m + a + e
@@ -345,7 +304,6 @@ def solve(N, D, N_s, m, a, e, T, days, K, leaves):
         keep getting consumed becomes the bottleneck and is filled next.
         """
         free = ~taken_mask
-        items = []
         target = -1
         best_slack = 0
         for i, rec in enumerate(pend):
@@ -359,11 +317,8 @@ def solve(N, D, N_s, m, a, e, T, days, K, leaves):
             if target < 0 or slack < best_slack:
                 target = i
                 best_slack = slack
-            items.append((need, mask))
         if target < 0:
             return -1
-        if not groups_ok(items):
-            return None
         return target
 
     def place_day(day, pend):
@@ -372,16 +327,16 @@ def solve(N, D, N_s, m, a, e, T, days, K, leaves):
         Each record in ``pend`` is ``[shift, need, cursor, candidates,
         suffix_masks]``.  Nurses are committed one at a time - instead of
         enumerating every ``C(len(candidates), need)`` tuple for a group - so
-        the exact Hall check runs after *each* assignment and a partial choice
-        that strands another group is rejected immediately rather than after
-        the whole group has been filled.
+        forward checking runs after *each* assignment and a partial choice
+        that leaves some group without enough candidates is rejected
+        immediately rather than after the whole group has been filled.
 
         A group's members are forced to appear at strictly increasing
         positions in its candidate list, so each *set* of nurses is still
         reached exactly once: the search space is identical to the one
-        ``combinations`` enumerated.  ``suffix_masks[cursor]`` is the set of
-        candidates still open to the group, which keeps the Hall check exact
-        under that restriction.
+        ``combinations`` enumerated.  This is sound because assignments within
+        a group are commutative.  ``suffix_masks[cursor]`` is the set of
+        candidates still open to the group under that restriction.
 
         The within-day backtracking runs on an explicit stack rather than by
         recursion: there are up to ``m + a + e`` nurses to place per day, so

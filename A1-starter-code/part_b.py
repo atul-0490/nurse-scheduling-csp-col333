@@ -50,6 +50,15 @@ POOL = 8
 # and 120; 60 solved two instances the longer thresholds never escaped.
 REBUILD_AFTER = 60
 
+# Random re-starts are "a series of searches from randomly generated initial
+# states" - a finite series, so the series needs a length.  This is it: once
+# this many consecutive re-starts have each been hill-climbed without beating
+# the incumbent, further re-starts are treated as unproductive.  It backs up
+# the objective_floor stop, which only fires when the bound is attainable;
+# on the instances where it is not, this is what stops the run from burning
+# the whole time budget.  Measured against 6, 12 and 50 - see the report.
+MAX_BARREN_RESTARTS = 25
+
 
 def parse_input(input_csv):
     with open(input_csv, "r", newline="", encoding="utf-8-sig") as f:
@@ -90,7 +99,14 @@ def nurse_cost(cm, ca, ce):
 
 
 def objective_floor(N, D, m, a, e, K):
-    """A provable lower bound on the objective of *any* valid roster.
+    """An admissible estimate of the best objective any valid roster can have.
+
+    Built the way the course notes build admissible heuristics: relax the
+    problem until it can be solved in closed form, without search, and the
+    optimum of the relaxation is a lower bound on the true optimum.  Here the
+    relaxation drops the leave, adjacency (H2/H3/H5/H6) and integrality
+    requirements and keeps only H4's daily coverage and H8's cap, so every
+    valid roster is still a solution of the relaxation.
 
     Rewriting one nurse's cost with p = cm - ca and q = ca - ce gives
 
@@ -102,24 +118,26 @@ def objective_floor(N, D, m, a, e, K):
         sum_i cm_i = D*m      sum_i ca_i = D*a      sum_i ce_i = D*e
 
     so sum_i p_i = D*(m-a) = P and sum_i q_i = D*(a-e) = Q are constants.
-    Two safe bounds follow for f(p, q) = p^2 + p*q + q^2:
+    Three bounds follow, each admissible on its own:
 
-    * f(p, q) >= max(|p|, |q|, |p+q|), which is a norm, so summing and
-      applying the triangle inequality gives cost >= 2*max(|P|, |Q|, |P+Q|);
-    * f is convex, so by Jensen the N nurses cannot do better than an even
-      split, giving cost >= 2*(P^2 + P*Q + Q^2)/N.
+    * f(p, q) = p^2 + p*q + q^2 >= max(|p|, |q|, |p+q|) is a norm, so summing
+      and applying the triangle inequality gives cost >= 2*max(|P|,|Q|,|P+Q|);
+    * f is convex, so by Jensen the N nurses cannot beat an even split, giving
+      cost >= 2*(P^2 + P*Q + Q^2)/N;
+    * a nurse's load is cm + ca + ce and the loads sum to the fixed
+      D*(m+a+e).  A zero-cost nurse has cm=ca=ce=t and so load 3t <= K, i.e.
+      at most 3*(K//3).  Whatever load exceeds that must be carried by nurses
+      costing at least 2 each, which bounds how many such nurses there are.
 
-    A third bound comes from K.  A nurse's load is exactly cm + ca + ce, and
-    the loads sum to the fixed D*(m+a+e), so a zero-cost nurse (cm=ca=ce=t)
-    carries load 3t <= K, i.e. at most 3*(K//3).  Anything above that has to
-    be carried by nurses costing at least 2 each, which bounds how many of
-    them there must be.
+    The notes also give the rule for combining them: the max of admissible
+    heuristics is itself admissible, and dominates each component, so the
+    strongest of the three is returned.  Every individual cost is even, so the
+    total may be rounded up to an even number.
 
-    Every individual cost is even, so the total may be rounded up to an even
-    number.  Reaching this floor proves optimality and lets the search stop
-    early instead of spending the whole time budget; the bounds ignore leaves
-    and adjacency, so the floor is often not attainable, and then it simply
-    never fires.
+    Reaching this value proves optimality, which lets the search stop instead
+    of spending the whole time budget re-searching ground it has covered.  The
+    relaxation ignores leaves and adjacency, so the bound is often not
+    attainable, and then it simply never fires.
     """
     if N <= 0 or D <= 0:
         return 0
@@ -169,46 +187,6 @@ def best_ranked_pair(left, right, legal, limit):
                 limit = delta
                 break
     return found, tests
-
-
-def groups_ok(items):
-    """Exact feasibility test for one day's outstanding role demands.
-
-    ``items`` is a list of ``(demand, candidate_mask)`` pairs, one per role
-    group, with unavailable nurses already cleared from the masks.  Nurses
-    within a group are interchangeable, so by the deficiency form of Hall's
-    theorem distinct nurses can be found for every group if and only if, for
-    every subset of groups, the summed demand does not exceed the size of the
-    union of their candidate sets.  The condition is exact - it never rejects
-    a day that could actually be staffed.
-
-    A day has at most four groups (B, M, A, E), so the subsets are unrolled;
-    this runs after every single nurse assignment.  Single-group subsets are
-    checked by the caller, which needs those counts anyway.
-    """
-    count = len(items)
-    if count < 2:
-        return True
-    n0, m0 = items[0]
-    n1, m1 = items[1]
-    if n0 + n1 > popcount(m0 | m1):
-        return False
-    if count == 2:
-        return True
-    n2, m2 = items[2]
-    if (n0 + n2 > popcount(m0 | m2) or n1 + n2 > popcount(m1 | m2)
-            or n0 + n1 + n2 > popcount(m0 | m1 | m2)):
-        return False
-    if count == 3:
-        return True
-    n3, m3 = items[3]
-    return not (n0 + n3 > popcount(m0 | m3)
-                or n1 + n3 > popcount(m1 | m3)
-                or n2 + n3 > popcount(m2 | m3)
-                or n0 + n1 + n3 > popcount(m0 | m1 | m3)
-                or n0 + n2 + n3 > popcount(m0 | m2 | m3)
-                or n1 + n2 + n3 > popcount(m1 | m2 | m3)
-                or n0 + n1 + n2 + n3 > popcount(m0 | m1 | m2 | m3))
 
 
 def solve(N, D, N_s, m, a, e, T, days, K, leaves):
@@ -263,8 +241,8 @@ def solve(N, D, N_s, m, a, e, T, days, K, leaves):
     node_limit = 0
     truncated = False
     soft_first = False
-    # Stop as soon as this provable floor is reached: no valid roster can beat
-    # it, so any further search would be wasted time.
+    # Stop as soon as this admissible bound is reached: no valid roster can
+    # beat it, so any further search would be wasted time.
     target = objective_floor(N, D, m, a, e, K)
     total_nodes = 0
     builds = 0
@@ -490,7 +468,6 @@ def solve(N, D, N_s, m, a, e, T, days, K, leaves):
         the day, so MRV reacts to every individual assignment.
         """
         free = ~taken_mask
-        items = []
         target = -1
         best_slack = 0
         for i, rec in enumerate(pend):
@@ -504,11 +481,8 @@ def solve(N, D, N_s, m, a, e, T, days, K, leaves):
             if target < 0 or slack < best_slack:
                 target = i
                 best_slack = slack
-            items.append((need, mask))
         if target < 0:
             return -1
-        if not groups_ok(items):
-            return None
         return target
 
     def place_day(day, pend):
@@ -517,12 +491,13 @@ def solve(N, D, N_s, m, a, e, T, days, K, leaves):
         Each record in ``pend`` is ``[shift, need, cursor, candidates,
         suffix_masks]``.  Nurses are committed one at a time - instead of
         enumerating every ``C(len(candidates), need)`` tuple for a group - so
-        the exact Hall check runs after *each* assignment and a partial choice
-        that strands another group is rejected immediately.
+        forward checking runs after *each* assignment and a partial choice
+        that leaves some group short of candidates is rejected immediately.
 
         A group's members are forced to appear at strictly increasing
         positions in its candidate list, so each *set* of nurses is reached
-        exactly once and the search space is unchanged.
+        exactly once and the search space is unchanged; this is sound because
+        assignments within a group are commutative.
 
         The within-day backtracking uses an explicit stack rather than
         recursion: with up to ``m + a + e`` nurses per day, recursing per
@@ -1221,15 +1196,18 @@ def solve(N, D, N_s, m, a, e, T, days, K, leaves):
     soft_first = True
     round_index = 0
     stagnation = 0
+    barren = 0
     rebuild_after = REBUILD_AFTER
-    while best_cost > target and not timed_out():
+    while best_cost > target and barren < MAX_BARREN_RESTARTS and not timed_out():
         round_index += 1
         if stagnation >= rebuild_after:
             # Diversify hardest: a completely fresh roster, built with the
-            # opposite construction priority.
+            # opposite construction priority.  This is one re-start in the
+            # series, so a fruitless one counts against the budget above.
             rng.shuffle(noise)
             soft_first = not soft_first
             stagnation = 0
+            barren += 1
             fresh = construct(build_limit)
             if fresh is None:
                 continue
@@ -1256,6 +1234,7 @@ def solve(N, D, N_s, m, a, e, T, days, K, leaves):
             best_counts = counts[:]
             best_loads = loads[:]
             stagnation = 0
+            barren = 0          # the series is paying off again
         else:
             stagnation += 1
 
