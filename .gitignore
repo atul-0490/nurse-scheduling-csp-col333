@@ -3,3 +3,4 @@ _pycache_
 stress_test/
 Notes/
 *.txt
+.claude/

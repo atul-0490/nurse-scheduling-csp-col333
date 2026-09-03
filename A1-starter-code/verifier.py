@@ -142,7 +142,7 @@ def verify_h7(instance, solution):
     """Every surgery-day crew includes a surgical nurse."""
     for day, day_type in enumerate(instance["days"]):
         if day_type == "S" and not any(
-            _shift(solution, nurse, day) != "R"
+            _shift(solution, nurse, day) == "B"
             for nurse in range(instance["N_s"])
         ):
             return False
